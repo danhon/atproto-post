@@ -160,4 +160,10 @@ To work on the library and an app together, `uv add --editable
 uv run pytest -q
 ```
 
-No network: every request is served by `httpx.MockTransport`.
+No network: every request is served by `httpx.MockTransport`. CI runs them
+on every push.
+
+## License
+
+MIT (see [LICENSE](LICENSE)). You're welcome to use it in your own bots;
+pin a tag as above. No support is promised.

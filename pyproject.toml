@@ -4,6 +4,8 @@ version = "0.3.0"
 description = "A minimal sync Bluesky PDS client for posting bots: log in, post, set the avatar"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "httpx>=0.27",
 ]
