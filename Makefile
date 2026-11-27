@@ -1,26 +1,33 @@
-# The two commands that matter, spelled once each so a release cannot be cut
+# The commands that matter, spelled once each so a release cannot be cut
 # without the checks. `make tag` exists because the failure it prevents is a
 # human typing `git tag` after remembering to run the tests — which is the
 # shape of atproto-post#1: v0.4.0 bumped the version without the lockfile, so
 # the tag's own CI run failed and points at a red commit for good.
-.PHONY: test release-check tag
+.PHONY: test check-tree check-lock-tests release-check tag
 
 test:
 	uv run pytest -q
 
-# Everything a tag needs to be true, and the reason each one is here:
+# The tag names code that exists in git. Apart from `tag`, which makes the
+# change it is about to commit, nothing should be released from a dirty tree.
+check-tree:
+	@git diff --quiet || { \
+		echo "check: the working tree is dirty; commit it before tagging" >&2; \
+		exit 1; }
+
+# The checks themselves. Each is here for a reason:
 #   `uv lock --check`   the lockfile describes pyproject (atproto-post#1)
-#   `uv sync --locked`  CI's install, so the check is the one CI runs
+#   `uv sync --locked`  CI's install, so this is the check CI runs
 #   the tests           a tag is a release, not just a commit
-#   a clean tree        so the tag names code that exists in git
-release-check:
+check-lock-tests:
 	uv lock --check
 	uv sync --locked -q
 	uv run pytest -q
-	@git diff --quiet || { \
-		echo "release-check: the working tree is dirty; commit it before tagging" >&2; \
-		exit 1; }
-	@echo "release-check: lock, tests and tree are clean"
+	@echo "check: lock and tests are clean"
+
+# Before a hand-typed `git tag`: the checks, and a reason to start from a
+# committed tree. `make tag` runs the same checks after making its change.
+release-check: check-tree check-lock-tests
 
 # `make tag VERSION=0.5.0`: bump, lock, check, commit, tag. Prints the push.
 tag:
@@ -31,7 +38,9 @@ tag:
 	uv lock
 	@test "$$(sed -n 's/^version = "\(.*\)"$$/\1/p' pyproject.toml)" = "$(VERSION)" || { \
 		echo "make tag: pyproject's version is not $(VERSION); uv lock may have rewritten it" >&2; exit 1; }
-	$(MAKE) --no-print-directory release-check
+	@# The bump is the change being released, so only the lock-and-tests half
+	@# applies here; `check-tree` would refuse the commit this recipe is making.
+	$(MAKE) --no-print-directory check-lock-tests
 	git add pyproject.toml uv.lock
 	git commit -m "v$(VERSION)"
 	git tag -a "v$(VERSION)" -m "v$(VERSION)"
