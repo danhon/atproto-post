@@ -1,5 +1,5 @@
 """A minimal Bluesky PDS client: createSession, createRecord, uploadBlob and
-the profile picture, no SDK.
+the profile record, no SDK.
 
 Follows the fleet's atproto conventions (reverse-proxy
 docs-site/docs/services/bluesky-clients.md):
@@ -290,11 +290,13 @@ class BlueskyClient:
             raise BlueskyError(f"uploadBlob without a blob: {response.text[:300]}",
                                status=response.status_code) from exc
 
-    # --- profile picture -----------------------------------------------------
+    # --- profile -------------------------------------------------------------
     #
-    # Unlike a post, the avatar is state, not an event: setting it twice to
-    # the same picture is harmless. So these calls are simply retried (by the
-    # caller, next tick) after any failure, ambiguous or not.
+    # Unlike a post, the profile is state, not an event: writing it twice to
+    # the same values is harmless. So these calls are simply retried (by the
+    # caller, next run) after any failure, ambiguous or not. A hand edit made
+    # between our read and our write is refused rather than overwritten, by
+    # `swapRecord`.
 
     def _authed(self, send) -> httpx.Response:
         if self._access_jwt is None:
@@ -309,35 +311,68 @@ class BlueskyClient:
             raise BlueskyError(f"transport error: {exc}") from exc
         return response
 
-    def set_avatar(self, png: bytes) -> None:
-        """Upload `png` and make it the profile picture, keeping every other
-        field of the profile record (name, bio, banner) as it is."""
-        blob = self.upload_blob(png, "image/png")
+    def _profile_record(self) -> tuple[dict, str | None]:
+        """The profile record as it stands, and the CID to swap against.
 
+        A missing record is an empty one carrying only `$type`; a profile
+        that exists but cannot be read is a `BlueskyError`, so a caller never
+        overwrites a record it failed to understand."""
         r = self._authed(lambda h: self._client.get(
             self._url("com.atproto.repo.getRecord"), headers=h,
             params={"repo": self.did, "collection": PROFILE_COLLECTION, "rkey": "self"}))
         if r.status_code == 400 and "RecordNotFound" in r.text:
-            record, swap = {"$type": PROFILE_COLLECTION}, None
-        elif r.status_code >= 400:
+            return {"$type": PROFILE_COLLECTION}, None
+        if r.status_code >= 400:
             _raise_for(r, "getRecord profile")
-        else:
-            try:
-                data = r.json()
-                record, swap = dict(data["value"]), data.get("cid")
-            except (ValueError, KeyError, TypeError) as exc:
-                raise BlueskyError(f"getRecord profile unreadable: {r.text[:300]}") from exc
+        try:
+            data = r.json()
+            return dict(data["value"]), data.get("cid")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BlueskyError(f"getRecord profile unreadable: {r.text[:300]}") from exc
 
-        record["avatar"] = blob
+    def _put_profile(self, changes: dict) -> None:
+        record, swap = self._profile_record()
+        record.update(changes)
         payload = {"repo": self.did, "collection": PROFILE_COLLECTION, "rkey": "self",
                    "record": record}
         if swap:
             # Refuse to write if the profile changed since we read it (say,
-            # someone edited the bio by hand): next tick reads it afresh.
+            # someone edited the bio by hand): next run reads it afresh.
             payload["swapRecord"] = swap
         r = self._authed(lambda h: self._client.post(
             self._url("com.atproto.repo.putRecord"), json=payload, headers=h))
         _raise_for(r, "putRecord profile")
+
+    def set_avatar(self, png: bytes) -> None:
+        """Upload `png` and make it the profile picture, keeping every other
+        field of the profile record (name, bio, banner) as it is."""
+        self.update_profile(avatar=png)
+
+    def update_profile(self, *, display_name: str | None = None,
+                       description: str | None = None,
+                       avatar: bytes | None = None) -> None:
+        """Set the display name, bio and/or picture, keeping every field not
+        named exactly as it is.
+
+        `None` means "leave it alone"; `""` clears a text field. An avatar is
+        uploaded as `image/png`, like `set_avatar`.
+
+        There is no client-side length check: the PDS refuses an over-long
+        name or bio as a `BlueskyError`, and counting graphemes correctly is
+        not something this library does.
+
+        State, not an event: a failure wrote nothing, so the caller may simply
+        run it again."""
+        changes: dict[str, object] = {}
+        if display_name is not None:
+            changes["displayName"] = display_name
+        if description is not None:
+            changes["description"] = description
+        if avatar is not None:
+            changes["avatar"] = self.upload_blob(avatar, "image/png")
+        if not changes:
+            raise ValueError("update_profile needs display_name, description or avatar")
+        self._put_profile(changes)
 
     def close(self) -> None:
         self._client.close()

@@ -1,7 +1,8 @@
 # atproto-post
 
 A minimal, synchronous Bluesky PDS client for posting bots: log in, post
-(with facets and image embeds), upload a blob, set the profile picture. About 250 lines of XRPC over `httpx`, no SDK.
+(with facets and image embeds), upload a blob, and set the profile (display
+name, bio, picture). About 250 lines of XRPC over `httpx`, no SDK.
 
 It was extracted in 2026-11 from two bots that each had their own copy,
 [Profane Town Crier](https://github.com/danhon/profane-town-crier) and
@@ -26,6 +27,11 @@ with BlueskyClient("https://bsky.social", "bot.bsky.social", app_password,
     blob = client.upload_blob(jpeg_bytes, "image/jpeg")
     client.post("A bird", embed={"$type": "app.bsky.embed.images",
                                  "images": [{"alt": "A bird", "image": blob}]})
+
+    # The profile, keeping every field not named. `None` means unchanged;
+    # `""` clears a text field.
+    client.update_profile(display_name="Bird Bot", description="Birds, hourly")
+    client.update_profile(avatar=png_bytes)
 ```
 
 ## What it does with failures
@@ -48,8 +54,9 @@ recovered from. So the library never retries it, and the app has to record
 that slot or row as attempted. `AmbiguousWriteError` subclasses
 `BlueskyError`. If you catch it, catch it first.
 
-**Nothing else escapes.** Every failure of `login`, `post`, `upload_blob` and
-`set_avatar` is a `BlueskyError` or its subclass, so `except BlueskyError` is a
+**Nothing else escapes.** Every failure of `login`, `post`, `upload_blob`,
+`set_avatar` and `update_profile` is a `BlueskyError` or its subclass, so
+`except BlueskyError` is a
 complete handler. This matters inside `post`, which logs in again by itself
 when the session expires (about every two hours): a network blip during that
 login is a refusal, not an ambiguous write. Before v0.2.1 it escaped as a raw
@@ -79,10 +86,15 @@ record may reference a blob another record already uses. Checked live on
 2026-11-11: the CIDs of BlueBirdNET's cached pictures match the blobs on its
 posts.
 
-`set_avatar` is state, not an event: setting the same picture twice is
-harmless, so any failure is safe to retry on the next tick. It keeps the rest
-of the profile record and uses `swapRecord`, so a hand edit made between the
-read and the write is not overwritten.
+The profile is state, not an event: writing the same name, bio or picture
+twice is harmless, so any failure is safe to retry on the next run.
+`update_profile` reads the record, changes only the fields it was given, and
+writes it back with `swapRecord`, so a hand edit made between the read and the
+write is refused rather than overwritten (`BlueskyError`, status `400`), and
+the caller's next run reads the record afresh. `set_avatar(png)` is
+`update_profile(avatar=png)` with the defaults filled in. There is no
+client-side length check on the name or bio: the PDS refuses an over-long one,
+and counting graphemes correctly isn't this library's job.
 
 ## Logging
 
@@ -125,6 +137,10 @@ and dry-run all live in the apps. That's where the bots differ.
 
 ## Versions
 
+- `v0.4.0` (2026-11-26): `update_profile(display_name=, description=, avatar=)`,
+  which changes only the fields named and keeps the rest of the profile
+  record; `set_avatar` now goes through it, behaviour unchanged. Additive. For
+  Profane Town Crier's third instance.
 - `v0.3.0` (2026-11-11): `RateLimitedError` (with `retry_after`), `.status` on
   every `BlueskyError`, and `blob_cid()`. **Behaviour change:** a 429 without
   `Retry-After` is retried once, not up to `max_retries` times, then raised.
@@ -142,7 +158,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.3.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.4.0.tar.gz",
 ]
 ```
 

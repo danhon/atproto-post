@@ -234,6 +234,86 @@ def test_set_avatar_refusal_raises():
         _client(handler).set_avatar(b"png")
 
 
+# --- update_profile (v0.4.0, for the criers' third instance) -----------------
+
+EXISTING_PROFILE = {"$type": "app.bsky.actor.profile", "displayName": "Old Name",
+                    "description": "old bio", "avatar": {"old": True}}
+
+
+def test_update_profile_changes_only_the_named_fields():
+    handler, seen = _profile_handler(
+        httpx.Response(200, json={"value": EXISTING_PROFILE, "cid": "c1"}))
+    _client(handler).update_profile(display_name="New Name")
+    put = seen["put"]
+    assert put["swapRecord"] == "c1"
+    assert put["record"]["displayName"] == "New Name"
+    assert put["record"]["description"] == "old bio"
+    assert put["record"]["avatar"] == {"old": True}
+    assert "upload_type" not in seen, "a text change must not upload a picture"
+
+
+def test_update_profile_creates_a_missing_profile():
+    handler, seen = _profile_handler(
+        httpx.Response(400, json={"error": "RecordNotFound"}))
+    _client(handler).update_profile(display_name="The Crier", description="a bio")
+    assert "swapRecord" not in seen["put"]
+    assert seen["put"]["record"] == {"$type": "app.bsky.actor.profile",
+                                     "displayName": "The Crier", "description": "a bio"}
+
+
+def test_update_profile_clears_a_field_with_an_empty_string():
+    handler, seen = _profile_handler(
+        httpx.Response(200, json={"value": EXISTING_PROFILE, "cid": "c1"}))
+    _client(handler).update_profile(description="")
+    assert seen["put"]["record"]["description"] == ""
+    assert seen["put"]["record"]["displayName"] == "Old Name"
+
+
+def test_update_profile_with_an_avatar_keeps_the_bio():
+    handler, seen = _profile_handler(
+        httpx.Response(200, json={"value": EXISTING_PROFILE, "cid": "c1"}))
+    _client(handler).update_profile(avatar=b"pngbytes")
+    assert seen["upload_type"] == "image/png"
+    assert seen["put"]["record"]["avatar"] == BLOB
+    assert seen["put"]["record"]["description"] == "old bio"
+
+
+def test_update_profile_refuses_a_profile_that_moved_underneath_it():
+    """`swapRecord` turns a concurrent hand edit into a refusal, not a lost
+    change: nothing is written and the caller can read the record afresh."""
+    seen = {}
+
+    def handler(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method.endswith("createSession"):
+            return httpx.Response(200, json=SESSION)
+        if method.endswith("getRecord"):
+            return httpx.Response(200, json={"value": EXISTING_PROFILE, "cid": "c1"})
+        if method.endswith("putRecord"):
+            seen["swap"] = json.loads(request.content)["swapRecord"]
+            return httpx.Response(400, json={"error": "InvalidSwap"})
+        raise AssertionError(method)
+
+    with pytest.raises(BlueskyError) as raised:
+        _client(handler).update_profile(description="new bio")
+    assert seen["swap"] == "c1"
+    assert raised.value.status == 400
+
+
+def test_update_profile_refuses_a_profile_it_cannot_read():
+    handler, _ = _profile_handler(httpx.Response(200, json={"value": 42}))
+    with pytest.raises(BlueskyError):
+        _client(handler).update_profile(display_name="x")
+
+
+def test_update_profile_needs_a_field_and_then_touches_nothing():
+    def handler(request):
+        raise AssertionError("no request expected")
+
+    with pytest.raises(ValueError):
+        _client(handler).update_profile()
+
+
 # --- upload_blob and embeds (v0.2.0, for BlueBirdNET) -------------------------
 
 
