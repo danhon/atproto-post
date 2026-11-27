@@ -170,6 +170,24 @@ want it.
 To work on the library and an app together, `uv add --editable
 ../atproto-post` in the app, and don't commit that.
 
+## Releases
+
+```bash
+make tag VERSION=0.5.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.5.0
+```
+
+`make tag` refuses a dirty tree, bumps the version, re-locks, runs
+`make release-check` (lock matches pyproject, `uv sync --locked`, the tests, a
+clean tree below the new commit), and tags only if all of it passes. It exists
+because `v0.4.0` was cut from a tree whose `uv.lock` still said `0.3.0`, so the
+tag's own CI run failed and now points at a red commit for good
+([#1](https://github.com/danhon/atproto-post/issues/1)). A newer `uv` may
+rewrite the lockfile's format during that re-lock; that is a one-off diff, not
+a problem.
+
+To tag by hand, run `make release-check` first — it is the same checks.
+
 ## Tests
 
 ```bash
