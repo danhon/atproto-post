@@ -1,8 +1,9 @@
 # atproto-post
 
 A minimal, synchronous Bluesky PDS client for posting bots: log in, post
-(with facets and image embeds), upload a blob, and set the profile (display
-name, bio, picture). About 250 lines of XRPC over `httpx`, no SDK.
+(with facets, mentions, replies and image embeds), upload a blob, and set the
+profile (display name, bio, picture). About 400 lines of XRPC over `httpx`, no
+SDK.
 
 It was extracted in 2026-11 from two bots that each had their own copy,
 [Profane Town Crier](https://github.com/danhon/profane-town-crier) and
@@ -34,6 +35,32 @@ with BlueskyClient("https://bsky.social", "bot.bsky.social", app_password,
     client.update_profile(avatar=png_bytes)
 ```
 
+## Replies and mentions
+
+A reply needs both the thread's first post (`root`) and the post being
+answered (`parent`), as strong refs. `reply_to` fills them in: with `root`
+left out it assumes the parent is the thread's first post.
+
+```python
+result = client.post("The tug Sarah is upriver", facets)
+client.reply_to(result, "She's all yours, Fremont")            # root == result
+client.reply_to(second, "...", root=result)                   # a reply to a reply
+```
+
+A mention facet carries the target's **DID**, not its handle, so the text and
+the facet have to agree. Write the `@handle` into the text, then ask for the
+facet; handles are resolved once per client and cached. Offsets are computed
+over UTF-8 bytes, so em dashes and accented names do not shift them.
+
+```python
+text = "oooh, a 27 m tug upriver — go get her, @fremontbridge"
+client.post(text, client.mentions(text, "fremontbridge"))
+```
+
+Both raise `ValueError` for a caller mistake that would otherwise post
+something quietly wrong: a reply with no `cid`, or a mention whose text does
+not contain the handle.
+
 ## What it does with failures
 
 | Response | `login` (createSession) | `post` (createRecord) | `upload_blob` |
@@ -54,8 +81,9 @@ recovered from. So the library never retries it, and the app has to record
 that slot or row as attempted. `AmbiguousWriteError` subclasses
 `BlueskyError`. If you catch it, catch it first.
 
-**Nothing else escapes.** Every failure of `login`, `post`, `upload_blob`,
-`set_avatar` and `update_profile` is a `BlueskyError` or its subclass, so
+**Nothing else escapes.** Every failure of `login`, `post`, `reply_to`,
+`resolve_handle`, `upload_blob`, `set_avatar` and `update_profile` is a
+`BlueskyError` or its subclass, so
 `except BlueskyError` is a
 complete handler. This matters inside `post`, which logs in again by itself
 when the session expires (about every two hours): a network blip during that

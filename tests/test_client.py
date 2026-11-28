@@ -7,7 +7,8 @@ import json
 import httpx
 import pytest
 
-from atproto_post import AmbiguousWriteError, BlueskyClient, BlueskyError, RateLimitedError, blob_cid
+from atproto_post import (AmbiguousWriteError, BlueskyClient, BlueskyError, PostRef,
+                         PostResult, RateLimitedError, blob_cid)
 from atproto_post import client as client_module
 
 SESSION = {"accessJwt": "jwt-1", "refreshJwt": "r", "did": "did:plc:abc", "handle": "pipe.test"}
@@ -580,3 +581,122 @@ def test_blob_cid_shape():
     cid = blob_cid(b"a bird")
     assert cid.startswith("bafkrei") and cid == cid.lower() and len(cid) == 59
     assert blob_cid(b"a bird") == cid != blob_cid(b"a bird!")
+
+
+# --- replies ----------------------------------------------------------------
+
+def _capture_client(resolve_did="did:plc:target"):
+    """A client whose createRecord payloads are captured, and which answers
+    resolveHandle with `resolve_did` (counting the lookups)."""
+    seen: list[dict] = []
+    lookups: list[str] = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("createSession"):
+            return httpx.Response(200, json=SESSION)
+        if path.endswith("resolveHandle"):
+            lookups.append(request.url.params["handle"])
+            return httpx.Response(200, json={"did": resolve_did})
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=CREATED)
+
+    return _client(handler), seen, lookups
+
+
+def test_reply_to_a_top_level_post_roots_at_the_parent():
+    client, seen, _ = _capture_client()
+    parent = PostResult(uri="at://did:plc:abc/app.bsky.feed.post/root", cid="cid0")
+    client.reply_to(parent, "another bridge here")
+    reply = seen[0]["record"]["reply"]
+    expected = {"$type": "com.atproto.repo.strongRef", "uri": parent.uri, "cid": "cid0"}
+    assert reply["root"] == expected
+    assert reply["parent"] == expected
+
+
+def test_reply_to_a_reply_keeps_the_thread_root():
+    client, seen, _ = _capture_client()
+    root = PostRef(uri="at://did:plc:abc/app.bsky.feed.post/1", cid="cid1")
+    parent = PostRef(uri="at://did:plc:abc/app.bsky.feed.post/2", cid="cid2")
+    client.reply_to(parent, "hi", root=root)
+    reply = seen[0]["record"]["reply"]
+    assert reply["root"]["uri"] == root.uri and reply["root"]["cid"] == "cid1"
+    assert reply["parent"]["uri"] == parent.uri and reply["parent"]["cid"] == "cid2"
+
+
+def test_a_reply_without_a_cid_is_refused_before_any_request():
+    calls = []
+
+    def handler(request):  # pragma: no cover - must never run
+        calls.append(request)
+        return httpx.Response(500)
+
+    client = _client(handler)
+    with pytest.raises(ValueError):
+        client.reply_to(PostResult(uri="at://x", cid=None), "hi")
+    assert calls == []
+
+
+def test_post_rejects_a_raw_tuple_as_a_reply():
+    client, _, _ = _capture_client()
+    with pytest.raises(TypeError):
+        client.post("hi", reply=("a", "b"))
+
+
+def test_a_post_without_a_reply_has_no_reply_field():
+    client, seen, _ = _capture_client()
+    client.post("hi")
+    assert "reply" not in seen[0]["record"]
+
+
+# --- mentions ---------------------------------------------------------------
+
+def test_mention_offsets_are_utf8_bytes():
+    client, _, _ = _capture_client()
+    text = "oooh — @bnsf51, mind the gap"
+    facet = client.mention(text, "bnsf51")
+    start = text.index("@bnsf51")
+    assert facet["index"]["byteStart"] == len(text[:start].encode("utf-8"))
+    assert facet["index"]["byteEnd"] == len(text[:start + len("@bnsf51")].encode("utf-8"))
+    # The em dash is three bytes: a character-based offset would be short.
+    assert facet["index"]["byteStart"] == start + 2
+    assert facet["features"] == [
+        {"$type": "app.bsky.richtext.facet#mention", "did": "did:plc:target"}]
+
+
+def test_mention_accepts_the_at_sign_already_in_the_handle():
+    client, _, _ = _capture_client()
+    facet = client.mention("look, @bnsf51", "@bnsf51")
+    assert facet["index"]["byteStart"] == 6
+
+
+def test_a_handle_is_resolved_once_per_client():
+    client, _, lookups = _capture_client()
+    client.mentions("a @bnsf51 and b @bnsf51", "bnsf51", "bnsf51")
+    assert lookups == ["bnsf51"]
+
+
+def test_mention_refuses_text_that_does_not_contain_it():
+    called = []
+    client = _client(lambda r: called.append(r) or httpx.Response(500))
+    with pytest.raises(ValueError):
+        client.mention("nothing here", "bnsf51")
+    assert called == []
+
+
+def test_users_did_is_resolved_from_the_pds():
+    client, _, lookups = _capture_client("did:plc:resolved")
+    assert client.resolve_handle("bnsf51") == "did:plc:resolved"
+    assert lookups == ["bnsf51"]
+
+
+def test_an_unknown_handle_is_a_bluesky_error():
+    def handler(request):
+        if request.url.path.endswith("createSession"):
+            return httpx.Response(200, json=SESSION)
+        return httpx.Response(400, json={"error": "InvalidRequest",
+                                         "message": "Unable to resolve handle"})
+
+    with pytest.raises(BlueskyError) as info:
+        _client(handler).resolve_handle("nobody.test")
+    assert info.value.status == 400

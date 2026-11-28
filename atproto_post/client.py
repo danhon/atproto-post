@@ -14,6 +14,12 @@ docs-site/docs/services/bluesky-clients.md):
 - `ExpiredToken` can arrive as `400`, not `401`; both trigger one re-login and
   one retry, which is safe because the PDS refused before writing.
 
+- Replies write `reply.root` and `reply.parent` strong refs. A malformed
+  one is accepted by the PDS and then hidden from the thread, so the shape is
+  tested rather than trusted.
+- Mentions carry a DID, not a handle, so the handle is resolved first (and
+  cached). Facet offsets are UTF-8 bytes.
+
 Extracted from bigpipebot and Profane Town Crier, 2026-11. Sync only: speedcam's
 async client is deliberately not served by this (see the README).
 """
@@ -33,6 +39,8 @@ log = logging.getLogger(__name__)
 
 POST_COLLECTION = "app.bsky.feed.post"
 PROFILE_COLLECTION = "app.bsky.actor.profile"
+STRONG_REF = "com.atproto.repo.strongRef"
+MENTION_FEATURE = "app.bsky.richtext.facet#mention"
 
 # A `Retry-After` is honoured up to this long. A bot blocked for an hour on
 # one call is worse than giving up and letting the next tick try again.
@@ -108,6 +116,52 @@ class PostResult:
     cid: str | None
 
 
+@dataclass(frozen=True)
+class PostRef:
+    """A post's address: its at-uri and the CID of the record version."""
+    uri: str
+    cid: str
+
+
+def _as_ref(value: object) -> PostRef:
+    """Accept a `PostRef` or a `PostResult` and insist on a usable cid."""
+    if isinstance(value, PostRef):
+        return value
+    uri = getattr(value, "uri", None)
+    cid = getattr(value, "cid", None)
+    if not uri or not cid:
+        raise ValueError(
+            "a reply needs a uri and a cid; pass a PostResult with both or a PostRef")
+    return PostRef(uri=uri, cid=cid)
+
+
+@dataclass
+class ReplyRef:
+    """What a reply record needs: the thread's `root` and the post being
+    answered (`parent`). Each may be a `PostRef` or a `PostResult`.
+
+    `reply_to` fills both in for the common case. Pass this directly only when
+    the reply is not to the thread's first post (a reply to a reply)."""
+    root: PostRef
+    parent: PostRef
+
+    def __post_init__(self) -> None:
+        self.root = _as_ref(self.root)
+        self.parent = _as_ref(self.parent)
+
+    @classmethod
+    def to(cls, parent: object, root: object | None = None) -> "ReplyRef":
+        """A reply to `parent`, whose thread started at `root` (default: `parent`)."""
+        parent_ref = _as_ref(parent)
+        return cls(root=parent_ref if root is None else _as_ref(root), parent=parent_ref)
+
+    def record(self) -> dict:
+        return {
+            "root": {"$type": STRONG_REF, "uri": self.root.uri, "cid": self.root.cid},
+            "parent": {"$type": STRONG_REF, "uri": self.parent.uri, "cid": self.parent.cid},
+        }
+
+
 class BlueskyClient:
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
@@ -123,6 +177,9 @@ class BlueskyClient:
         self._access_jwt: str | None = None
         self.did: str | None = None
         self.handle: str | None = None
+        # handle -> DID, so a bridge mentioned in every post costs one lookup
+        # per process rather than one per post.
+        self._dids: dict[str, str] = {}
 
     def _url(self, method: str) -> str:
         return f"{self.pds}/xrpc/{method}"
@@ -214,10 +271,14 @@ class BlueskyClient:
             raise AmbiguousWriteError(f"createRecord transport error: {exc}") from exc
 
     def post(self, text: str, facets: list[dict] | None = None, *,
-             created_at: dt.datetime | None = None, embed: dict | None = None) -> PostResult:
+             created_at: dt.datetime | None = None, embed: dict | None = None,
+             reply: ReplyRef | None = None) -> PostResult:
         """`created_at` backdates the record (backfill only); default now.
         `embed` is passed through as the record's embed, e.g. an
-        `app.bsky.embed.images` holding blobs from `upload_blob`."""
+        `app.bsky.embed.images` holding blobs from `upload_blob`.
+        `reply` makes the post a reply; `reply_to` is the convenient form."""
+        if reply is not None and not isinstance(reply, ReplyRef):
+            raise TypeError("reply must be a ReplyRef; use reply_to() or ReplyRef.to()")
         if self._access_jwt is None:
             self.login()
         when = (created_at or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -231,6 +292,8 @@ class BlueskyClient:
             record["facets"] = facets
         if embed is not None:
             record["embed"] = embed
+        if reply is not None:
+            record["reply"] = reply.record()
         payload = {"repo": self.did, "collection": POST_COLLECTION, "record": record}
 
         response = self._create(payload)
@@ -249,6 +312,69 @@ class BlueskyClient:
             raise AmbiguousWriteError(f"createRecord {code} without a uri: {response.text[:300]}",
                                       status=code) from exc
         return PostResult(uri=uri, cid=data.get("cid"))
+
+    def reply_to(self, parent: PostResult | PostRef, text: str,
+                 facets: list[dict] | None = None, *,
+                 root: PostResult | PostRef | None = None,
+                 created_at: dt.datetime | None = None,
+                 embed: dict | None = None) -> PostResult:
+        """Post `text` as a reply to `parent`.
+
+        `root` defaults to `parent`, which is right for a reply to a
+        top-level post. Replying to a reply needs the thread's first post as
+        well, or the PDS accepts the record and then hides the reply from the
+        thread — pass it as `root`."""
+        return self.post(text, facets, created_at=created_at, embed=embed,
+                         reply=ReplyRef.to(parent, root))
+
+    # --- mentions -------------------------------------------------------------
+
+    def resolve_handle(self, handle: str) -> str:
+        """The DID for `handle`, cached for the life of the client.
+
+        A mention facet carries the target's DID, not its handle, so a bot
+        that addresses another account has to resolve it first. A 429 is
+        raised rather than retried: the answer never changes, the cache makes
+        it one call, and the caller's next tick can try again."""
+        if handle in self._dids:
+            return self._dids[handle]
+        try:
+            response = self._client.get(self._url("com.atproto.identity.resolveHandle"),
+                                        params={"handle": handle})
+        except httpx.TransportError as exc:
+            raise BlueskyError(f"resolveHandle transport error: {exc}") from exc
+        _raise_for(response, "resolveHandle")
+        try:
+            did = response.json()["did"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BlueskyError(
+                f"resolveHandle {response.status_code} without a did: {response.text[:300]}",
+                status=response.status_code) from exc
+        self._dids[handle] = did
+        return did
+
+    def mention(self, text: str, handle: str) -> dict:
+        """The facet that turns `@handle` inside `text` into a working mention.
+
+        Facet offsets are over UTF-8 bytes, not characters, so the caller's
+        em dashes and accented hull names do not shift it. Raises `ValueError`
+        when the text does not contain the mention, since that is a bug in the
+        caller rather than something to paper over."""
+        needle = handle if handle.startswith("@") else f"@{handle}"
+        start = text.find(needle)
+        if start < 0:
+            raise ValueError(f"{needle!r} is not in the text")
+        end = start + len(needle)
+        did = self.resolve_handle(needle.lstrip("@"))
+        return {
+            "index": {"byteStart": len(text[:start].encode("utf-8")),
+                      "byteEnd": len(text[:end].encode("utf-8"))},
+            "features": [{"$type": MENTION_FEATURE, "did": did}],
+        }
+
+    def mentions(self, text: str, *handles: str) -> list[dict]:
+        """One facet per handle, in the order given. See `mention`."""
+        return [self.mention(text, handle) for handle in handles]
 
     # --- blobs ----------------------------------------------------------------
 
