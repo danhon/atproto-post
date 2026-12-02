@@ -20,6 +20,10 @@ docs-site/docs/services/bluesky-clients.md):
 - `ExpiredToken` can arrive as `400`, not `401`; both trigger one re-login and
   one retry, which is safe because the PDS refused before writing.
 
+Each call declares which of these apply to it as a `Policy` (the table below
+`Flow`), and `_Core._call` is the one loop that carries them out (from
+atproto-post#7).
+
 - Replies write `reply.root` and `reply.parent` strong refs. A malformed
   one is accepted by the PDS and then hidden from the thread, so the shape is
   tested rather than trusted.
@@ -341,6 +345,48 @@ class Sleep:
 Flow = Generator["Request | Sleep", "httpx.Response | None", Any]
 
 
+# --- the call policy -----------------------------------------------------------
+#
+# Every XRPC exchange runs through `_Core._call` under one of these, so the
+# rules in the module docstring are written once and each call only declares
+# what a failure means for it:
+#
+#   RETRY      try again, waiting (a 429 honours Retry-After)
+#   AMBIGUOUS  the write may have happened: raise AmbiguousWriteError, never repeat
+#   RAISE      raise BlueskyError (RateLimitedError for a 429); the caller decides
+
+RETRY, AMBIGUOUS, RAISE = "retry", "ambiguous", "raise"
+
+
+@dataclass(frozen=True)
+class Policy:
+    """How one call is run. `name` is what its errors and log lines call it.
+    `auth` sends the session (logging in first, and again once if it has
+    expired); `limited` waits at the process-wide read limiter per attempt."""
+    name: str
+    on_429: str
+    on_5xx: str
+    on_transport: str
+    auth: bool
+    limited: bool = False
+
+
+#                         name                 429    5xx        transport  auth
+CREATE_SESSION = Policy("createSession",     RETRY, RETRY,     RAISE,     auth=False)
+CREATE_RECORD = Policy("createRecord",       RETRY, AMBIGUOUS, AMBIGUOUS, auth=True)
+UPLOAD_BLOB = Policy("uploadBlob",           RETRY, RETRY,     RAISE,     auth=True)
+GET_PROFILE = Policy("getRecord profile",    RETRY, RAISE,     RAISE,     auth=True)
+PUT_PROFILE = Policy("putRecord profile",    RETRY, RAISE,     RAISE,     auth=True)
+# The answer never changes and is cached, so one call per handle; the caller's
+# next tick is the retry.
+RESOLVE_HANDLE = Policy("resolveHandle",     RAISE, RAISE,     RAISE,     auth=False)
+
+
+def read_policy(method: str, *, auth: bool) -> Policy:
+    """A read changes nothing, so every failure but a 4xx is worth repeating."""
+    return Policy(method, RETRY, RETRY, RETRY, auth=auth, limited=True)
+
+
 def _is_expired(response: httpx.Response) -> bool:
     """An expired or invalid session: `401`, or `400` with `ExpiredToken`."""
     if response.status_code == 401:
@@ -389,55 +435,82 @@ class _Core:
     def _auth(self, extra: dict | None = None) -> dict:
         return {"Authorization": f"Bearer {self._access_jwt}", **(extra or {})}
 
-    # --- retries ----------------------------------------------------------------
+    # --- the one call loop ----------------------------------------------------
 
-    def _backoff(self, make, *, retry_server_errors: bool) -> Flow:
-        """Send `make()` until it isn't worth repeating; return the response.
+    def _call(self, policy: Policy, make, *, accept=None) -> Flow:
+        """Run one XRPC exchange under `policy`; return the response that ends it.
+
+        `make()` builds the request afresh for each attempt, so it reads the
+        session (`self.did`) as it is then; the session's header is added here
+        when the policy is authenticated. Returns a `2xx`, or a response that
+        `accept` takes; every other ending raises, named after the call:
+        `RateLimitedError` on a `429`, `AmbiguousWriteError` where the policy
+        says the write may have happened, `BlueskyError` otherwise.
 
         A 429 with Retry-After is retried, waiting that long (capped). A bare
         429 is retried once, after a second, in case it was a burst limit; a
-        second bare 429 is returned for the caller to raise. A 5xx is retried
-        only when `retry_server_errors`: never on a write that could have
-        happened. `make` is called per attempt, so a header reads the session
-        as it is then."""
+        second one is raised. An expired session logs in again once, and that
+        try doesn't count against `max_retries`."""
+        if policy.auth:
+            yield from self._session()
         delay = 1.0
-        bare_429_retried = False
-        response: httpx.Response | None = None
-        for attempt in range(self.max_retries):
-            response = yield make()
+        bare_429_retried = relogged = False
+        attempt = 0
+        while True:
+            attempt += 1
+            last = attempt >= self.max_retries
+            if policy.limited:
+                wait = self.read_limiter.reserve()
+                if wait > 0:
+                    yield Sleep(wait)
+            request = make()
+            if policy.auth:
+                request.headers = self._auth(request.headers)
+            try:
+                response = yield request
+            except httpx.TransportError as exc:
+                if policy.on_transport != RETRY or last:
+                    error = (AmbiguousWriteError if policy.on_transport == AMBIGUOUS
+                             else BlueskyError)
+                    raise error(_transport(policy.name, exc)) from exc
+                log.warning("%s transport error (%s); retrying in %.1fs (%d/%d)",
+                            policy.name, type(exc).__name__, delay, attempt,
+                            self.max_retries)
+                yield Sleep(delay)
+                delay = min(delay * 2, 60.0)
+                continue
             code = response.status_code
-            retryable = code == 429 or (code >= 500 and retry_server_errors)
-            if not retryable or attempt == self.max_retries - 1:
+            if policy.auth and not relogged and _is_expired(response):
+                log.info("session expired; logging in again")
+                yield from self._login()
+                relogged = True
+                attempt -= 1
+                continue
+            if code < 400 or (accept is not None and accept(response)):
                 return response
-            wait = delay
-            if code == 429:
+            wait = None     # None: not worth repeating, so raise
+            if not last and code == 429 and policy.on_429 == RETRY:
                 retry_after = _retry_after(response)
                 if retry_after is not None:
-                    wait = min(max(wait, retry_after), MAX_RETRY_WAIT_SECONDS)
-                elif bare_429_retried:
-                    return response
-                else:
+                    wait = min(max(delay, retry_after), MAX_RETRY_WAIT_SECONDS)
+                elif not bare_429_retried:
                     bare_429_retried = True
                     wait = 1.0
-            log.warning("PDS returned %s; retrying in %.1fs (%d/%d)", code, wait,
-                        attempt + 1, self.max_retries)
+            elif not last and code >= 500 and policy.on_5xx == RETRY:
+                wait = delay
+            if wait is None:
+                _raise_for(response, policy.name, ambiguous_5xx=policy.on_5xx == AMBIGUOUS)
+            log.warning("%s returned %s; retrying in %.1fs (%d/%d)", policy.name, code,
+                        wait, attempt, self.max_retries)
             yield Sleep(wait)
             delay = min(delay * 2, 60.0)
-        assert response is not None
-        return response
 
     # --- session ----------------------------------------------------------------
 
     def _login(self) -> Flow:
-        try:
-            response = yield from self._backoff(
-                lambda: Request("POST", self._url("com.atproto.server.createSession"),
-                                json={"identifier": self.username,
-                                      "password": self.app_password}),
-                retry_server_errors=True)
-        except httpx.TransportError as exc:
-            raise BlueskyError(_transport("createSession", exc)) from exc
-        _raise_for(response, "createSession")
+        response = yield from self._call(CREATE_SESSION, lambda: Request(
+            "POST", self._url("com.atproto.server.createSession"),
+            json={"identifier": self.username, "password": self.app_password}))
         try:
             data = response.json()
             access_jwt, did = data["accessJwt"], data["did"]
@@ -454,15 +527,6 @@ class _Core:
             yield from self._login()
 
     # --- posts ------------------------------------------------------------------
-
-    def _create(self, payload: dict) -> Flow:
-        try:
-            return (yield from self._backoff(
-                lambda: Request("POST", self._url("com.atproto.repo.createRecord"),
-                                json=payload, headers=self._auth()),
-                retry_server_errors=False))
-        except httpx.TransportError as exc:
-            raise AmbiguousWriteError(_transport("createRecord", exc)) from exc
 
     def _post(self, text: str, facets: list[dict] | None, *, created_at: dt.datetime | None,
               embed: dict | None, reply: ReplyRef | None) -> Flow:
@@ -482,18 +546,11 @@ class _Core:
             record["embed"] = embed
         if reply is not None:
             record["reply"] = reply.record()
-        payload = {"repo": self.did, "collection": POST_COLLECTION, "record": record}
-
-        response = yield from self._create(payload)
-        if _is_expired(response):
-            log.info("session expired; logging in again")
-            yield from self._login()
-            payload["repo"] = self.did
-            response = yield from self._create(payload)
-
-        code = response.status_code
         try:
-            _raise_for(response, "createRecord", ambiguous_5xx=True)
+            response = yield from self._call(CREATE_RECORD, lambda: Request(
+                "POST", self._url("com.atproto.repo.createRecord"),
+                # The repo is read per attempt: a new session may be a new DID.
+                json={"repo": self.did, "collection": POST_COLLECTION, "record": record}))
         except AmbiguousWriteError:
             raise
         except BlueskyError:
@@ -504,7 +561,7 @@ class _Core:
             uri = data["uri"]
         except (ValueError, KeyError, TypeError) as exc:
             raise AmbiguousWriteError(_describe("createRecord", response, "without a uri"),
-                                      status=code) from exc
+                                      status=response.status_code) from exc
         self._keep_blobs(record)
         return PostResult(uri=uri, cid=data.get("cid"))
 
@@ -518,12 +575,8 @@ class _Core:
     def _resolve_handle(self, handle: str) -> Flow:
         if handle in self._dids:
             return self._dids[handle]
-        try:
-            response = yield Request("GET", self._url("com.atproto.identity.resolveHandle"),
-                                     params={"handle": handle})
-        except httpx.TransportError as exc:
-            raise BlueskyError(_transport("resolveHandle", exc)) from exc
-        _raise_for(response, "resolveHandle")
+        response = yield from self._call(RESOLVE_HANDLE, lambda: Request(
+            "GET", self._url("com.atproto.identity.resolveHandle"), params={"handle": handle}))
         try:
             did = response.json()["did"]
         except (ValueError, KeyError, TypeError) as exc:
@@ -554,23 +607,9 @@ class _Core:
         known = self._blobs.get(blob_cid(content))
         if reuse and known is not None and known.get("mimeType") == mime:
             return copy.deepcopy(known)
-        yield from self._session()
-
-        def send() -> Flow:
-            return (yield from self._backoff(
-                lambda: Request("POST", self._url("com.atproto.repo.uploadBlob"),
-                                content=content, headers=self._auth({"Content-Type": mime})),
-                retry_server_errors=True))
-
-        try:
-            response = yield from send()
-            if _is_expired(response):
-                log.info("session expired; logging in again")
-                yield from self._login()
-                response = yield from send()
-        except httpx.TransportError as exc:
-            raise BlueskyError(_transport("uploadBlob", exc)) from exc
-        _raise_for(response, "uploadBlob")
+        response = yield from self._call(UPLOAD_BLOB, lambda: Request(
+            "POST", self._url("com.atproto.repo.uploadBlob"), content=content,
+            headers={"Content-Type": mime}))
         try:
             blob = response.json()["blob"]
         except (ValueError, KeyError, TypeError) as exc:
@@ -600,33 +639,21 @@ class _Core:
     # between our read and our write is refused rather than overwritten, by
     # `swapRecord`.
 
-    def _authed(self, make) -> Flow:
-        """Send `make(headers)` with the session, logging in again once if it
-        has expired. Every failure is a `BlueskyError`."""
-        yield from self._session()
-        try:
-            response = yield make(self._auth())
-            if _is_expired(response):
-                log.info("session expired; logging in again")
-                yield from self._login()
-                response = yield make(self._auth())
-        except httpx.TransportError as exc:
-            raise BlueskyError(_transport("profile", exc)) from exc
-        return response
-
     def _profile_record(self) -> Flow:
         """The profile record as it stands, and the CID to swap against.
 
         A missing record is an empty one carrying only `$type`; a profile
         that exists but cannot be read is a `BlueskyError`, so a caller never
         overwrites a record it failed to understand."""
-        r = yield from self._authed(lambda h: Request(
-            "GET", self._url("com.atproto.repo.getRecord"), headers=h,
-            params={"repo": self.did, "collection": PROFILE_COLLECTION, "rkey": "self"}))
-        if r.status_code == 400 and _xrpc_error(r) == "RecordNotFound":
+        def missing(response: httpx.Response) -> bool:
+            return response.status_code == 400 and _xrpc_error(response) == "RecordNotFound"
+
+        r = yield from self._call(GET_PROFILE, lambda: Request(
+            "GET", self._url("com.atproto.repo.getRecord"),
+            params={"repo": self.did, "collection": PROFILE_COLLECTION, "rkey": "self"}),
+            accept=missing)
+        if missing(r):
             return {"$type": PROFILE_COLLECTION}, None
-        if r.status_code >= 400:
-            _raise_for(r, "getRecord profile")
         try:
             data = r.json()
             return dict(data["value"]), data.get("cid")
@@ -665,10 +692,9 @@ class _Core:
             # Refuse to write if the profile changed since we read it (say,
             # someone edited the bio by hand): next run reads it afresh.
             payload["swapRecord"] = swap
-        r = yield from self._authed(lambda h: Request(
-            "POST", self._url("com.atproto.repo.putRecord"), json=payload, headers=h))
         try:
-            _raise_for(r, "putRecord profile")
+            yield from self._call(PUT_PROFILE, lambda: Request(
+                "POST", self._url("com.atproto.repo.putRecord"), json=payload))
         except BlueskyError:
             self._forget_blobs(record)
             raise
@@ -682,70 +708,22 @@ class _Core:
 
     # --- reads ------------------------------------------------------------------
     #
-    # A read changes nothing, so unlike a write it is retried after a 5xx or a
-    # transport error. Every attempt waits its turn at the process-wide
-    # limiter first. A 429 follows the write rules: Retry-After honoured
-    # (capped), a bare one retried once and then raised as RateLimitedError.
+    # Each runs under `read_policy`: retried after a 5xx or a transport error,
+    # since a read changes nothing, and every attempt waits its turn at the
+    # process-wide limiter first.
 
     def _read(self, method: str, params: dict, *, auth: bool, host: str | None = None) -> Flow:
         """GET `method`, from the PDS with the session when `auth`, else from
         `host` (default: the public AppView) with no credentials."""
         base = self.pds if auth else (host or self.appview)
-        url = f"{base}/xrpc/{method}"
         query = {k: v for k, v in params.items() if v is not None}
-        if auth:
-            yield from self._session()
-        delay = 1.0
-        bare_429_retried = False
-        relogged = False
-        attempt = 0
-        while True:
-            attempt += 1
-            wait = self.read_limiter.reserve()
-            if wait > 0:
-                yield Sleep(wait)
-            last = attempt >= self.max_retries
-            try:
-                response = yield Request("GET", url, params=query,
-                                         headers=self._auth() if auth else {})
-            except httpx.TransportError as exc:
-                if last:
-                    raise BlueskyError(_transport(method, exc)) from exc
-                log.warning("%s transport error (%s); retrying in %.1fs (%d/%d)", method,
-                            type(exc).__name__, delay, attempt, self.max_retries)
-                yield Sleep(delay)
-                delay = min(delay * 2, 60.0)
-                continue
-            code = response.status_code
-            if auth and not relogged and _is_expired(response):
-                log.info("session expired; logging in again")
-                yield from self._login()
-                relogged = True
-                attempt -= 1      # the expired try doesn't count
-                continue
-            if code < 400:
-                try:
-                    return response.json()
-                except ValueError as exc:
-                    raise BlueskyError(_describe(method, response, "unreadable"),
-                                       status=code) from exc
-            retryable = code == 429 or code >= 500
-            if not retryable or last:
-                _raise_for(response, method)
-            pause = delay
-            if code == 429:
-                retry_after = _retry_after(response)
-                if retry_after is not None:
-                    pause = min(max(pause, retry_after), MAX_RETRY_WAIT_SECONDS)
-                elif bare_429_retried:
-                    _raise_for(response, method)
-                else:
-                    bare_429_retried = True
-                    pause = 1.0
-            log.warning("%s returned %s; retrying in %.1fs (%d/%d)", method, code, pause,
-                        attempt, self.max_retries)
-            yield Sleep(pause)
-            delay = min(delay * 2, 60.0)
+        response = yield from self._call(read_policy(method, auth=auth), lambda: Request(
+            "GET", f"{base}/xrpc/{method}", params=query))
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise BlueskyError(_describe(method, response, "unreadable"),
+                               status=response.status_code) from exc
 
     @staticmethod
     def _page(data: object, key: str, method: str) -> Page:

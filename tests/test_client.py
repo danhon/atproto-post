@@ -548,6 +548,24 @@ def test_set_avatar_429_is_rate_limited():
         _client(handler).set_avatar(b"png")
 
 
+def test_a_profile_429_with_retry_after_is_waited_out(monkeypatch):
+    """Before atproto-post#7 the profile calls raised every 429 at once, Retry-After or not."""
+    slept = []
+    monkeypatch.setattr(client_module.time, "sleep", slept.append)
+    answers = [httpx.Response(429, headers={"retry-after": "5"}),
+               httpx.Response(200, json={"value": EXISTING_PROFILE, "cid": "c1"})]
+    handler, seen = _profile_handler(None)
+
+    def first_429(request):
+        if request.url.path.endswith("getRecord"):
+            return answers.pop(0)
+        return handler(request)
+
+    assert _client(first_429).update_profile(description="new bio") is True
+    assert 5.0 in slept
+    assert seen["put"]["record"]["description"] == "new bio"
+
+
 # --- the status code is on the exception, not only in its message -----------
 
 def test_status_is_exposed_on_errors():

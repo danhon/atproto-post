@@ -150,16 +150,16 @@ else raises a `BlueskyError`, never `AmbiguousWriteError`.
 
 ## What it does with failures
 
-| Response | `login` (createSession) | `post` (createRecord) | `upload_blob` |
-|---|---|---|---|
-| `429` with `Retry-After` | Retried, waiting that long (capped at 5 min); then `RateLimitedError` | Same | Same |
-| `429` without `Retry-After` | Retried once after 1 s, then `RateLimitedError` (`retry_after=None`) | Same | Same |
-| `5xx` | Retried | `AmbiguousWriteError`, not retried | Retried (a blob is harmless to upload twice) |
-| Transport error (timeout, reset) | `BlueskyError` (nothing was written) | `AmbiguousWriteError` | `BlueskyError` |
-| `2xx` with no readable session | `BlueskyError` | — | — |
-| `2xx` with no readable `uri` | — | `AmbiguousWriteError` | — |
-| `400 ExpiredToken`/`InvalidToken`, or `401` | — | One re-login, one retry | One re-login, one retry |
-| Other `4xx` | `BlueskyError` | `BlueskyError` | `BlueskyError` |
+| Response | `login` (createSession) | `post` (createRecord) | `upload_blob` | `update_profile` (getRecord, putRecord) |
+|---|---|---|---|---|
+| `429` with `Retry-After` | Retried, waiting that long (capped at 5 min); then `RateLimitedError` | Same | Same | Same |
+| `429` without `Retry-After` | Retried once after 1 s, then `RateLimitedError` (`retry_after=None`) | Same | Same | Same |
+| `5xx` | Retried | `AmbiguousWriteError`, not retried | Retried (a blob is harmless to upload twice) | `BlueskyError` (the next run tries again) |
+| Transport error (timeout, reset) | `BlueskyError` (nothing was written) | `AmbiguousWriteError` | `BlueskyError` | `BlueskyError` |
+| `2xx` with no readable session | `BlueskyError` | — | — | — |
+| `2xx` with no readable `uri` | — | `AmbiguousWriteError` | — | `BlueskyError` (an unreadable profile) |
+| `400 ExpiredToken`/`InvalidToken`, or `401` | — | One re-login, one retry | One re-login, one retry | One re-login, one retry |
+| Other `4xx` | `BlueskyError` | `BlueskyError` | `BlueskyError` | `BlueskyError` (a missing profile is an empty one) |
 
 **An ambiguous write is the caller's problem, deliberately.** The PDS may have
 committed the record and then failed to say so. Retrying would risk a
@@ -250,7 +250,7 @@ logging itself: no handlers, no levels. What it says:
 | Level | When |
 |---|---|
 | `INFO` | `logged in as <handle> (<did>)`; `session expired; logging in again` |
-| `WARNING` | `PDS returned <code>; retrying in <n>s (<attempt>/<max>)`, on a `429` (any call; once only without `Retry-After`) or a `5xx` (`login`, `upload_blob`) |
+| `WARNING` | `<call> returned <code>; retrying in <n>s (<attempt>/<max>)`, on a `429` (any call but `resolve_handle`; once only without `Retry-After`) or a `5xx` (`login`, `upload_blob`, reads); `<call> transport error (<type>); retrying ...` on a read |
 
 **It doesn't log post outcomes.** Posted, refused and ambiguous all come back
 to the caller, as a `PostResult` or an exception. The app logs them, because
@@ -285,6 +285,11 @@ resizing (no imaging dependency), and logging setup.
 
 ## Versions
 
+- Unreleased: every call runs under one call policy (atproto-post#7).
+  **Behaviour change:** `update_profile` and `set_avatar` now retry a `429`
+  like every other call (`Retry-After` honoured; a bare one retried once),
+  where before they raised it at once. Retry log lines name the call
+  (`createRecord returned 429; ...`), not `PDS returned 429; ...`.
 - `v0.10.0` (2026-12-02): reads: `get_timeline`, `get_author_feed`,
   `get_profile(s)` and `list_records`, returning `Page`s, all through one
   process-wide `RateLimiter` (`shared_read_limiter()`, 3/s). Additive.
