@@ -36,12 +36,13 @@ from dataclasses import dataclass
 
 import httpx
 
+from . import text as text_helpers
+
 log = logging.getLogger(__name__)
 
 POST_COLLECTION = "app.bsky.feed.post"
 PROFILE_COLLECTION = "app.bsky.actor.profile"
 STRONG_REF = "com.atproto.repo.strongRef"
-MENTION_FEATURE = "app.bsky.richtext.facet#mention"
 
 # A `Retry-After` is honoured up to this long. A bot blocked for an hour on
 # one call is worse than giving up and letting the next tick try again.
@@ -389,27 +390,26 @@ class BlueskyClient:
         self._dids[handle] = did
         return did
 
-    def mention(self, text: str, handle: str) -> dict:
-        """The facet that turns `@handle` inside `text` into a working mention.
+    def mention(self, text: str, token: str, handle: str | None = None) -> dict:
+        """The facet that turns `@token` inside `text` into a working mention.
 
-        Facet offsets are over UTF-8 bytes, not characters, so the caller's
-        em dashes and accented hull names do not shift it. Raises `ValueError`
-        when the text does not contain the mention, since that is a bug in the
-        caller rather than something to paper over."""
-        needle = handle if handle.startswith("@") else f"@{handle}"
-        start = text.find(needle)
-        if start < 0:
-            raise ValueError(f"{needle!r} is not in the text")
-        end = start + len(needle)
-        did = self.resolve_handle(needle.lstrip("@"))
-        return {
-            "index": {"byteStart": len(text[:start].encode("utf-8")),
-                      "byteEnd": len(text[:end].encode("utf-8"))},
-            "features": [{"$type": MENTION_FEATURE, "did": did}],
-        }
+        `token` is what the text shows; `handle` is the account it means, and
+        defaults to the token. They differ when the text uses a short name
+        (`@bnsf51`) for a longer handle (`bnsf51.example.com`).
+
+        Offsets are UTF-8 bytes, so em dashes and accented names don't shift
+        them. The token must stand as a whole word (`@pipe` isn't found in
+        `@pipeline`). Raises `ValueError`, before any request, when the text
+        doesn't contain it: that's a bug in the caller, not something to
+        paper over."""
+        facet = text_helpers.mention_facet(text, token, did="")  # checks the text first
+        did = self.resolve_handle((handle or token).lstrip("@"))
+        facet["features"][0]["did"] = did
+        return facet
 
     def mentions(self, text: str, *handles: str) -> list[dict]:
-        """One facet per handle, in the order given. See `mention`."""
+        """One facet per handle, in the order given, each written as `@handle`
+        in the text. See `mention`."""
         return [self.mention(text, handle) for handle in handles]
 
     # --- blobs ----------------------------------------------------------------

@@ -1,7 +1,7 @@
 # atproto-post
 
 A minimal, synchronous Bluesky PDS client for posting bots: log in, post
-(with facets, mentions, replies and image embeds), upload a blob, and set the
+(with link, tag and mention facets, replies and image embeds), upload a blob, and set the
 profile (display name, bio, picture). About 400 lines of XRPC over `httpx`, no
 SDK.
 
@@ -60,6 +60,40 @@ client.post(text, client.mentions(text, "fremontbridge"))
 Both raise `ValueError` for a caller mistake that would otherwise post
 something quietly wrong: a reply with no `cid`, or a mention whose text does
 not contain the handle.
+
+A short name in the text can mention a longer handle: the text shows the
+token, the facet carries the DID the handle resolves to.
+
+```python
+client.mention("over to you, @bnsf51", "bnsf51", handle="bnsf51.example.com")
+```
+
+## Length and facets
+
+Pure functions, no network (`from atproto_post import ...`):
+
+| Helper | What it gives |
+|---|---|
+| `graphemes(text)`, `fits(text, limit=300)` | The length Bluesky counts. `len()` counts code points, so a flag or an emoji with a skin tone counts double or more |
+| `link(text, needle, uri, after=0)` | A link facet over the first `needle`: a footer's "About me", a vessel's name |
+| `links_in(text, targets=None)` | A link facet for each `http(s)://` URL written in the text. Bluesky doesn't link a URL without one. `targets` maps a URL as written to the one the facet points at, so tracking stays out of the text |
+| `tag(text, "#name")` | A hashtag facet |
+| `mention_facet(text, token, did)` | A mention when the DID is already known (`client.mention` resolves it) |
+| `post_url(uri, handle=None)` | The post's `bsky.app` address; by DID unless a handle is given |
+| `byte_index(text, start, end)` | The facet `index` for a character range, for anything not covered above |
+
+All of them take character positions and turn them into UTF-8 byte offsets,
+which is what a facet's `index` is. Each raises `ValueError` when the text
+doesn't contain what it was asked to mark, before any request. A `@mention`
+or `#tag` has to stand as a whole word: `@pipe` isn't found in `@pipeline`.
+
+```python
+from atproto_post import fits, link, links_in
+
+text = f"{body} · About me · The numbers"
+assert fits(text)
+client.post(text, [link(text, "About me", ABOUT_URL), link(text, "The numbers", DATA_URL)])
+```
 
 ## What it does with failures
 
@@ -167,11 +201,17 @@ two months while its pictures were missing, and nobody saw it.
 
 ## Not in scope
 
-Async, rate limiting of AppView reads, scheduling, deduplication, templating,
+Async, rate limiting of AppView reads, scheduling, deduplication, templating
+(building the sentence; the facets and length check above are in),
 and dry-run all live in the apps. That's where the bots differ.
 
 ## Versions
 
+- `v0.7.0` (2026-12-02): text helpers: `graphemes`, `fits`, `link`,
+  `links_in`, `tag`, `mention_facet`, `post_url`, `byte_index`;
+  `client.mention(text, token, handle=)` for a short token. Adds the `regex`
+  dependency (grapheme segmentation). A mention token now has to stand as a
+  whole word; before, `@pipe` matched inside `@pipeline`. Otherwise additive.
 - `v0.6.0` (2026-12-02): error messages never carry the response body;
   `.error` holds the XRPC error name. **Message change only:** code that
   tests `.status` or the exception class needs no change.
@@ -199,7 +239,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.6.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.7.0.tar.gz",
 ]
 ```
 
@@ -214,8 +254,8 @@ To work on the library and an app together, `uv add --editable
 ## Releases
 
 ```bash
-make tag VERSION=0.7.0   # bump pyproject and uv.lock, check, commit, tag
-git push origin main v0.7.0
+make tag VERSION=0.8.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.8.0
 ```
 
 `make tag` refuses a dirty tree, bumps the version, re-locks, runs

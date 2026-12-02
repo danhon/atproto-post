@@ -684,6 +684,16 @@ def test_mention_refuses_text_that_does_not_contain_it():
     assert called == []
 
 
+def test_mention_shows_a_short_token_and_resolves_the_full_handle():
+    client, _, lookups = _capture_client()
+    text = "over to you, @bnsf51"
+    facet = client.mention(text, "bnsf51", handle="bnsf51.example.com")
+    assert lookups == ["bnsf51.example.com"]
+    i = facet["index"]
+    assert text.encode()[i["byteStart"]:i["byteEnd"]] == b"@bnsf51"
+    assert facet["features"][0]["did"] == "did:plc:target"
+
+
 def test_users_did_is_resolved_from_the_pds():
     client, _, lookups = _capture_client("did:plc:resolved")
     assert client.resolve_handle("bnsf51") == "did:plc:resolved"
