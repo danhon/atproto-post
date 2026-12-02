@@ -42,6 +42,7 @@ tag:
 	@# applies here; `check-tree` would refuse the commit this recipe is making.
 	$(MAKE) --no-print-directory check-lock-tests
 	git add pyproject.toml uv.lock
-	git commit -m "v$(VERSION)"
+	@# DEV-6: every commit names its host.
+	git commit -m "v$(VERSION)" -m "Host: $$(hostname -s)"
 	git tag -a "v$(VERSION)" -m "v$(VERSION)"
 	@echo "tagged v$(VERSION): push with \`git push origin main v$(VERSION)\`"
