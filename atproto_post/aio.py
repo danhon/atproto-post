@@ -3,7 +3,8 @@
 Every decision (what to retry, when a write is ambiguous, when a session has
 expired, what the record says) is in `_core` and shared with the sync client;
 this module only awaits what it asks for (from v0.9.0). Method for method it
-is `BlueskyClient` with `await`, and the docstrings there apply here.
+is `BlueskyClient` with `await`: both get their methods, docstrings included,
+from the one declaration of each in `_ops`.
 
     async with AsyncBlueskyClient(pds, handle, app_password, langs=["en"]) as client:
         result = await client.post("Hello")
@@ -12,15 +13,14 @@ is `BlueskyClient` with `await`, and the docstrings there apply here.
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 
 import httpx
 
-from ._core import (DEFAULT_APPVIEW, Flow, Page, PostRef, PostResult, RateLimiter, ReplyRef,
-                    Sleep, _Core)
+from ._core import DEFAULT_APPVIEW, Flow, RateLimiter, Sleep
+from ._ops import _Operations
 
 
-class AsyncBlueskyClient(_Core):
+class AsyncBlueskyClient(_Operations):
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
                  client: httpx.AsyncClient | None = None, appview: str = DEFAULT_APPVIEW,
@@ -59,77 +59,8 @@ class AsyncBlueskyClient(_Core):
                 except httpx.TransportError as exc:
                     error = exc
 
-    async def login(self) -> None:
-        """See `BlueskyClient.login`."""
-        await self._run(self._login())
-
-    async def post(self, text: str, facets: list[dict] | None = None, *,
-                   created_at: dt.datetime | None = None, embed: dict | None = None,
-                   reply: ReplyRef | None = None) -> PostResult:
-        """See `BlueskyClient.post`. Catch `AmbiguousWriteError` first."""
-        return await self._run(self._post(text, facets, created_at=created_at, embed=embed,
-                                          reply=reply))
-
-    async def reply_to(self, parent: PostResult | PostRef, text: str,
-                       facets: list[dict] | None = None, *,
-                       root: PostResult | PostRef | None = None,
-                       created_at: dt.datetime | None = None,
-                       embed: dict | None = None) -> PostResult:
-        """See `BlueskyClient.reply_to`."""
-        return await self._run(self._reply_to(parent, text, facets, root=root,
-                                              created_at=created_at, embed=embed))
-
-    async def resolve_handle(self, handle: str) -> str:
-        """See `BlueskyClient.resolve_handle`."""
-        return await self._run(self._resolve_handle(handle))
-
-    async def mention(self, text: str, token: str, handle: str | None = None, *,
-                      after: int = 0) -> dict:
-        """See `BlueskyClient.mention`."""
-        return await self._run(self._mention(text, token, handle, after))
-
-    async def mentions(self, text: str, *handles: str) -> list[dict]:
-        """See `BlueskyClient.mentions`."""
-        return await self._run(self._mentions(text, handles))
-
-    async def upload_blob(self, content: bytes, content_type: str, *,
-                          reuse: bool = True) -> dict:
-        """See `BlueskyClient.upload_blob`."""
-        return await self._run(self._upload_blob(content, content_type, reuse))
-
-    async def set_avatar(self, png: bytes) -> None:
-        """See `BlueskyClient.set_avatar`."""
-        await self.update_profile(avatar=png)
-
-    async def update_profile(self, *, display_name: str | None = None,
-                             description: str | None = None,
-                             avatar: bytes | None = None,
-                             self_labels: list[str] | None = None) -> bool:
-        """See `BlueskyClient.update_profile`."""
-        return await self._run(self._update_profile(display_name, description, avatar,
-                                                    self_labels))
-
-    async def get_timeline(self, *, limit: int = 50, cursor: str | None = None) -> Page:
-        """See `BlueskyClient.get_timeline`."""
-        return await self._run(self._get_timeline(limit, cursor))
-
-    async def get_author_feed(self, actor: str, *, limit: int = 50,
-                              cursor: str | None = None, filter: str | None = None) -> Page:
-        """See `BlueskyClient.get_author_feed`."""
-        return await self._run(self._get_author_feed(actor, limit, cursor, filter))
-
-    async def get_profile(self, actor: str) -> dict:
-        """See `BlueskyClient.get_profile`."""
-        return await self._run(self._get_profile(actor))
-
-    async def get_profiles(self, actors: list[str]) -> list[dict]:
-        """See `BlueskyClient.get_profiles`."""
-        return await self._run(self._get_profiles(actors))
-
-    async def list_records(self, collection: str, *, repo: str | None = None,
-                           limit: int = 100, cursor: str | None = None) -> Page:
-        """See `BlueskyClient.list_records`."""
-        return await self._run(self._list_records(collection, repo, limit, cursor))
+    # The operations are declared once, in `_ops`, and arrive here as
+    # coroutine methods awaiting `_run` (atproto-post#9).
 
     async def aclose(self) -> None:
         await self._client.aclose()

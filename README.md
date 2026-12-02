@@ -52,7 +52,10 @@ Both clients share one core (`atproto_post/_core.py`). Every operation there
 is a generator that yields the requests and waits it needs, and the two
 clients only carry them out. So what's retried, what's ambiguous and when a
 session has expired are decided once, and one table of tests runs against
-both clients. Calls on one async client run one at a time: they share its
+both clients. The public methods are declared once too
+(`atproto_post/_ops.py`: signature, docstring, which flow), and each client
+gets them from there, plain or `async`; a test fails if the two ever differ
+in signature. Calls on one async client run one at a time: they share its
 session and blob memory, so concurrent first posts log in once, not once
 each.
 
