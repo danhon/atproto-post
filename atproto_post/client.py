@@ -33,6 +33,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import httpx
@@ -165,6 +166,29 @@ def _blob_links(value: object) -> set[str]:
     return found
 
 
+# How many blob refs a client remembers (each a few hundred bytes).
+MAX_REMEMBERED_BLOBS = 1024
+
+
+class _Recent(OrderedDict):
+    """A dict that forgets its least recently used entry past `limit`."""
+
+    def __init__(self, limit: int):
+        super().__init__()
+        self.limit = limit
+
+    def get(self, key, default=None):
+        if key in self:
+            self.move_to_end(key)
+        return super().get(key, default)
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        while len(self) > self.limit:
+            self.popitem(last=False)
+
+
 def blob_cid(content: bytes) -> str:
     """The CID a PDS gives `content` as a blob: CIDv1, raw codec, sha256,
     base32. Use it to recognise a blob already uploaded, and reuse its ref
@@ -248,8 +272,10 @@ class BlueskyClient:
         # once a write that uses one succeeds it moves to `_blobs`, and only
         # those are reused: an unreferenced blob is eventually discarded by
         # the PDS, so reusing one could point a record at nothing.
-        self._uploaded: dict[str, dict] = {}
-        self._blobs: dict[str, dict] = {}
+        # Both are bounded, oldest out first: a bot posting a new picture each
+        # time would otherwise keep every ref for the life of the process.
+        self._uploaded: _Recent = _Recent(MAX_REMEMBERED_BLOBS)
+        self._blobs: _Recent = _Recent(MAX_REMEMBERED_BLOBS)
 
     def _url(self, method: str) -> str:
         return f"{self.pds}/xrpc/{method}"

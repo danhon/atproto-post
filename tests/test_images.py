@@ -215,3 +215,15 @@ def test_a_refused_profile_write_forgets_the_new_avatar():
     server.refuse_put = False
     client.set_avatar(b"up")
     assert server.count("uploadBlob") == 2
+
+
+def test_the_blob_memory_is_bounded(monkeypatch):
+    monkeypatch.setattr(client_module, "MAX_REMEMBERED_BLOBS", 2)
+    server = Server()
+    client = _client(server)
+    for content in (b"a", b"b", b"c"):
+        blob = client.upload_blob(content, "image/png")
+        client.post("x", embed=images_embed([(blob, "alt", (1, 1))]))
+    client.upload_blob(b"c", "image/png")     # remembered
+    client.upload_blob(b"a", "image/png")     # the oldest, forgotten
+    assert server.count("uploadBlob") == 4
