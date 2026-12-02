@@ -390,7 +390,8 @@ class BlueskyClient:
         self._dids[handle] = did
         return did
 
-    def mention(self, text: str, token: str, handle: str | None = None) -> dict:
+    def mention(self, text: str, token: str, handle: str | None = None, *,
+                after: int = 0) -> dict:
         """The facet that turns `@token` inside `text` into a working mention.
 
         `token` is what the text shows; `handle` is the account it means, and
@@ -401,16 +402,23 @@ class BlueskyClient:
         them. The token must stand as a whole word (`@pipe` isn't found in
         `@pipeline`). Raises `ValueError`, before any request, when the text
         doesn't contain it: that's a bug in the caller, not something to
-        paper over."""
-        facet = text_helpers.mention_facet(text, token, did="")  # checks the text first
+        paper over. `after` skips earlier occurrences, as in `text.link`."""
+        facet = text_helpers.mention_facet(text, token, did="", after=after)  # checks first
         did = self.resolve_handle((handle or token).lstrip("@"))
         facet["features"][0]["did"] = did
         return facet
 
     def mentions(self, text: str, *handles: str) -> list[dict]:
         """One facet per handle, in the order given, each written as `@handle`
-        in the text. See `mention`."""
-        return [self.mention(text, handle) for handle in handles]
+        in the text. A handle given twice marks its next occurrence, not the
+        first one again. See `mention`."""
+        facets, after = [], {}
+        for handle in handles:
+            facet = self.mention(text, handle, after=after.get(handle, 0))
+            facets.append(facet)
+            end = len(text.encode("utf-8")[:facet["index"]["byteEnd"]].decode("utf-8"))
+            after[handle] = end
+        return facets
 
     # --- blobs ----------------------------------------------------------------
 

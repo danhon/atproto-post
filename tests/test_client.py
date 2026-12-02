@@ -672,8 +672,10 @@ def test_mention_accepts_the_at_sign_already_in_the_handle():
 
 def test_a_handle_is_resolved_once_per_client():
     client, _, lookups = _capture_client()
-    client.mentions("a @bnsf51 and b @bnsf51", "bnsf51", "bnsf51")
+    facets = client.mentions("a @bnsf51 and b @bnsf51", "bnsf51", "bnsf51")
     assert lookups == ["bnsf51"]
+    # The second mention marks the second @bnsf51, not the first again.
+    assert [f["index"]["byteStart"] for f in facets] == [2, 16]
 
 
 def test_mention_refuses_text_that_does_not_contain_it():

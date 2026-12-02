@@ -104,14 +104,14 @@ def links_in(text: str, targets: dict[str, str] | None = None) -> list[dict]:
     return facets
 
 
-def _token(text: str, needle: str) -> int:
+def _token(text: str, needle: str, after: int = 0) -> int:
     """Where `needle` (an `@mention` or `#tag`) stands as a whole token.
 
     Not inside a longer word (`@pipe` isn't found in `@pipeline`), and a dot
     after it ends a sentence only if no word follows (`@a.bsky.social` is
     one handle)."""
     pattern = regex.compile(rf"(?<![\w@#]){regex.escape(needle)}(?![\w-]|\.\w)")
-    match = pattern.search(text)
+    match = pattern.search(text, after)
     if match is None:
         raise ValueError(f"{needle!r} is not in the text as a whole word")
     return match.start()
@@ -126,13 +126,14 @@ def tag(text: str, name: str) -> dict:
     return _facet(text, start, start + 1 + len(name), {"$type": TAG_FEATURE, "tag": name})
 
 
-def mention_facet(text: str, token: str, did: str) -> dict:
-    """A mention facet over `@token` in `text`, carrying `did`.
+def mention_facet(text: str, token: str, did: str, *, after: int = 0) -> dict:
+    """A mention facet over the first `@token` in `text` at or after
+    character `after`, carrying `did`.
 
     The DID is what makes it a mention; the token is only what readers see.
     Use `BlueskyClient.mention` to resolve the DID."""
     needle = token if token.startswith("@") else f"@{token}"
-    start = _token(text, needle)
+    start = _token(text, needle, after)
     return _facet(text, start, start + len(needle), {"$type": MENTION_FEATURE, "did": did})
 
 
