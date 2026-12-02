@@ -38,6 +38,8 @@ import datetime as dt
 import hashlib
 import logging
 import re
+import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Generator
@@ -257,6 +259,64 @@ class ReplyRef:
         }
 
 
+# --- reads ----------------------------------------------------------------------
+
+# The AppView's read budget is per IP (3,000 requests per 5 minutes), shared
+# by every app on the box. The fleet's readers each cap themselves at 3/s.
+DEFAULT_READ_RATE = 3.0
+DEFAULT_APPVIEW = "https://public.api.bsky.app"
+
+
+class RateLimiter:
+    """Spaces calls at most `rate` per second, across every client and
+    thread in the process that shares it.
+
+    `reserve()` books the next slot and says how long to wait for it; the
+    caller waits (`time.sleep` or `asyncio.sleep`), so one limiter serves
+    sync and async code alike. A limiter owned by each client multiplies by
+    the number of clients: sonde measured 18 req/s from three jobs at a
+    configured 3 (fleet docs, "Rate limiters must be process-wide")."""
+
+    def __init__(self, rate: float, *, clock=time.monotonic):
+        if rate <= 0:
+            raise ValueError("rate must be positive")
+        self.rate = rate
+        self._clock = clock
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def reserve(self) -> float:
+        """Book the next slot; return the seconds until it (0 if now)."""
+        with self._lock:
+            now = self._clock()
+            at = max(now, self._next)
+            self._next = at + 1.0 / self.rate
+            return at - now
+
+
+_SHARED_READS: RateLimiter | None = None
+_SHARED_LOCK = threading.Lock()
+
+
+def shared_read_limiter(rate: float = DEFAULT_READ_RATE) -> RateLimiter:
+    """The process's one read limiter, made on first use.
+
+    Every client reads through it unless given its own. `rate` applies only
+    the first time; to change it later, set `.rate`."""
+    global _SHARED_READS
+    with _SHARED_LOCK:
+        if _SHARED_READS is None:
+            _SHARED_READS = RateLimiter(rate)
+        return _SHARED_READS
+
+
+@dataclass
+class Page:
+    """One page of a list read, and the cursor for the next (None at the end)."""
+    items: list
+    cursor: str | None
+
+
 # --- what a flow asks its driver to do ------------------------------------------
 
 @dataclass
@@ -299,8 +359,11 @@ class _Core:
     `AsyncBlueskyClient`, which add a transport."""
 
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
-                 max_retries: int = 4):
+                 max_retries: int = 4, appview: str = DEFAULT_APPVIEW,
+                 read_limiter: RateLimiter | None = None):
         self.pds = pds.rstrip("/")
+        self.appview = appview.rstrip("/")
+        self.read_limiter = read_limiter or shared_read_limiter()
         self.langs = list(langs)
         self.username = username
         self.app_password = app_password
@@ -616,3 +679,113 @@ class _Core:
             # profile used this one (inferred): don't hand it out again.
             self._blobs.pop(old_avatar, None)
         return True
+
+    # --- reads ------------------------------------------------------------------
+    #
+    # A read changes nothing, so unlike a write it is retried after a 5xx or a
+    # transport error. Every attempt waits its turn at the process-wide
+    # limiter first. A 429 follows the write rules: Retry-After honoured
+    # (capped), a bare one retried once and then raised as RateLimitedError.
+
+    def _read(self, method: str, params: dict, *, auth: bool, host: str | None = None) -> Flow:
+        """GET `method`, from the PDS with the session when `auth`, else from
+        `host` (default: the public AppView) with no credentials."""
+        base = self.pds if auth else (host or self.appview)
+        url = f"{base}/xrpc/{method}"
+        query = {k: v for k, v in params.items() if v is not None}
+        if auth:
+            yield from self._session()
+        delay = 1.0
+        bare_429_retried = False
+        relogged = False
+        attempt = 0
+        while True:
+            attempt += 1
+            wait = self.read_limiter.reserve()
+            if wait > 0:
+                yield Sleep(wait)
+            last = attempt >= self.max_retries
+            try:
+                response = yield Request("GET", url, params=query,
+                                         headers=self._auth() if auth else {})
+            except httpx.TransportError as exc:
+                if last:
+                    raise BlueskyError(_transport(method, exc)) from exc
+                log.warning("%s transport error (%s); retrying in %.1fs (%d/%d)", method,
+                            type(exc).__name__, delay, attempt, self.max_retries)
+                yield Sleep(delay)
+                delay = min(delay * 2, 60.0)
+                continue
+            code = response.status_code
+            if auth and not relogged and _is_expired(response):
+                log.info("session expired; logging in again")
+                yield from self._login()
+                relogged = True
+                attempt -= 1      # the expired try doesn't count
+                continue
+            if code < 400:
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    raise BlueskyError(_describe(method, response, "unreadable"),
+                                       status=code) from exc
+            retryable = code == 429 or code >= 500
+            if not retryable or last:
+                _raise_for(response, method)
+            pause = delay
+            if code == 429:
+                retry_after = _retry_after(response)
+                if retry_after is not None:
+                    pause = min(max(pause, retry_after), MAX_RETRY_WAIT_SECONDS)
+                elif bare_429_retried:
+                    _raise_for(response, method)
+                else:
+                    bare_429_retried = True
+                    pause = 1.0
+            log.warning("%s returned %s; retrying in %.1fs (%d/%d)", method, code, pause,
+                        attempt, self.max_retries)
+            yield Sleep(pause)
+            delay = min(delay * 2, 60.0)
+
+    @staticmethod
+    def _page(data: object, key: str, method: str) -> Page:
+        if not isinstance(data, dict) or not isinstance(data.get(key), list):
+            raise BlueskyError(f"{method} reply without {key}")
+        cursor = data.get("cursor")
+        return Page(items=data[key], cursor=cursor if isinstance(cursor, str) else None)
+
+    def _get_timeline(self, limit: int, cursor: str | None) -> Flow:
+        data = yield from self._read("app.bsky.feed.getTimeline",
+                                     {"limit": limit, "cursor": cursor}, auth=True)
+        return self._page(data, "feed", "getTimeline")
+
+    def _get_author_feed(self, actor: str, limit: int, cursor: str | None,
+                         filter: str | None) -> Flow:
+        data = yield from self._read("app.bsky.feed.getAuthorFeed",
+                                     {"actor": actor, "limit": limit, "cursor": cursor,
+                                      "filter": filter}, auth=False)
+        return self._page(data, "feed", "getAuthorFeed")
+
+    def _get_profile(self, actor: str) -> Flow:
+        data = yield from self._read("app.bsky.actor.getProfile", {"actor": actor},
+                                     auth=False)
+        if not isinstance(data, dict) or "did" not in data:
+            raise BlueskyError("getProfile reply without a did")
+        return data
+
+    def _get_profiles(self, actors: list[str]) -> Flow:
+        if not 1 <= len(actors) <= 25:
+            raise ValueError("getProfiles takes 1 to 25 actors")
+        data = yield from self._read("app.bsky.actor.getProfiles", {"actors": list(actors)},
+                                     auth=False)
+        return self._page(data, "profiles", "getProfiles").items
+
+    def _list_records(self, collection: str, repo: str | None, limit: int,
+                      cursor: str | None) -> Flow:
+        if repo is None:
+            yield from self._session()
+            repo = self.did
+        data = yield from self._read("com.atproto.repo.listRecords",
+                                     {"repo": repo, "collection": collection, "limit": limit,
+                                      "cursor": cursor}, auth=False, host=self.pds)
+        return self._page(data, "records", "listRecords")

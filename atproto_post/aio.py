@@ -16,15 +16,19 @@ import datetime as dt
 
 import httpx
 
-from ._core import Flow, PostRef, PostResult, ReplyRef, Sleep, _Core
+from ._core import (DEFAULT_APPVIEW, Flow, Page, PostRef, PostResult, RateLimiter, ReplyRef,
+                    Sleep, _Core)
 
 
 class AsyncBlueskyClient(_Core):
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
-                 client: httpx.AsyncClient | None = None):
-        """`langs` has no default on purpose, as in `BlueskyClient`."""
-        super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries)
+                 client: httpx.AsyncClient | None = None, appview: str = DEFAULT_APPVIEW,
+                 read_limiter: RateLimiter | None = None):
+        """As `BlueskyClient`. The read limiter is the same process-wide one by
+        default, so sync and async clients in one process share the cap."""
+        super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries,
+                         appview=appview, read_limiter=read_limiter)
         self._client = client or httpx.AsyncClient(timeout=timeout)
         self._sleep = asyncio.sleep
         # One flow at a time per client: they share the session and the blob
@@ -104,6 +108,28 @@ class AsyncBlueskyClient(_Core):
         """See `BlueskyClient.update_profile`."""
         return await self._run(self._update_profile(display_name, description, avatar,
                                                     self_labels))
+
+    async def get_timeline(self, *, limit: int = 50, cursor: str | None = None) -> Page:
+        """See `BlueskyClient.get_timeline`."""
+        return await self._run(self._get_timeline(limit, cursor))
+
+    async def get_author_feed(self, actor: str, *, limit: int = 50,
+                              cursor: str | None = None, filter: str | None = None) -> Page:
+        """See `BlueskyClient.get_author_feed`."""
+        return await self._run(self._get_author_feed(actor, limit, cursor, filter))
+
+    async def get_profile(self, actor: str) -> dict:
+        """See `BlueskyClient.get_profile`."""
+        return await self._run(self._get_profile(actor))
+
+    async def get_profiles(self, actors: list[str]) -> list[dict]:
+        """See `BlueskyClient.get_profiles`."""
+        return await self._run(self._get_profiles(actors))
+
+    async def list_records(self, collection: str, *, repo: str | None = None,
+                           limit: int = 100, cursor: str | None = None) -> Page:
+        """See `BlueskyClient.list_records`."""
+        return await self._run(self._list_records(collection, repo, limit, cursor))
 
     async def aclose(self) -> None:
         await self._client.aclose()

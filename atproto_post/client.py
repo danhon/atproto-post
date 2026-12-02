@@ -31,18 +31,25 @@ import time
 import httpx
 
 # Re-exported: `from atproto_post.client import ...` worked before v0.9.0.
-from ._core import (MAX_REMEMBERED_BLOBS, MAX_RETRY_WAIT_SECONDS,  # noqa: F401
-                    AmbiguousWriteError, BlueskyError, Flow, PostRef, PostResult,
-                    RateLimitedError, ReplyRef, Request, Sleep, _Core, blob_cid, log)
+from ._core import (DEFAULT_APPVIEW, MAX_REMEMBERED_BLOBS,  # noqa: F401
+                    MAX_RETRY_WAIT_SECONDS, AmbiguousWriteError, BlueskyError, Flow, Page,
+                    PostRef, PostResult, RateLimitedError, RateLimiter, ReplyRef, Request,
+                    Sleep, _Core, blob_cid, log)
 
 
 class BlueskyClient(_Core):
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
-                 client: httpx.Client | None = None):
+                 client: httpx.Client | None = None, appview: str = DEFAULT_APPVIEW,
+                 read_limiter: RateLimiter | None = None):
         """`langs` has no default on purpose: the bots differ (en-GB, en-US), and
-        a default would be silently wrong for one of them."""
-        super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries)
+        a default would be silently wrong for one of them.
+
+        Reads go through `read_limiter`, by default the process's one
+        (`shared_read_limiter()`, 3 requests a second); unauthenticated ones
+        go to `appview`."""
+        super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries,
+                         appview=appview, read_limiter=read_limiter)
         self._client = client or httpx.Client(timeout=timeout)
 
     def _run(self, flow: Flow):
@@ -171,6 +178,37 @@ class BlueskyClient(_Core):
         again. A hand edit made between the read and the write is refused by
         `swapRecord` rather than overwritten (`BlueskyError`, status 400)."""
         return self._run(self._update_profile(display_name, description, avatar, self_labels))
+
+    # --- reads (from v0.10.0) ---------------------------------------------------
+    #
+    # Each waits its turn at the process-wide read limiter (BSKY-2), and is
+    # retried after a 5xx or transport error, since a read changes nothing.
+    # Failures are `BlueskyError` (`RateLimitedError` on a 429 that persists).
+
+    def get_timeline(self, *, limit: int = 50, cursor: str | None = None) -> Page:
+        """A page of the account's home timeline (`feed` items), through the
+        PDS with the session. Pass the page's `cursor` for the next one."""
+        return self._run(self._get_timeline(limit, cursor))
+
+    def get_author_feed(self, actor: str, *, limit: int = 50, cursor: str | None = None,
+                        filter: str | None = None) -> Page:
+        """A page of `actor`'s posts, from the public AppView."""
+        return self._run(self._get_author_feed(actor, limit, cursor, filter))
+
+    def get_profile(self, actor: str) -> dict:
+        """`actor`'s profile view (handle or DID), from the public AppView."""
+        return self._run(self._get_profile(actor))
+
+    def get_profiles(self, actors: list[str]) -> list[dict]:
+        """Up to 25 profile views in one request, from the public AppView."""
+        return self._run(self._get_profiles(actors))
+
+    def list_records(self, collection: str, *, repo: str | None = None, limit: int = 100,
+                     cursor: str | None = None) -> Page:
+        """A page of `collection`'s records in `repo` (default: this account),
+        read from this client's PDS without credentials. Another account's
+        records are only there if its repo lives on the same PDS."""
+        return self._run(self._list_records(collection, repo, limit, cursor))
 
     def close(self) -> None:
         self._client.close()

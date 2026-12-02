@@ -1,8 +1,9 @@
 # atproto-post
 
 A minimal Bluesky PDS client for posting bots, sync or async: log in, post
-(with link, tag and mention facets, replies and image embeds), upload a blob, and set the
-profile (display name, bio, picture). XRPC over `httpx`, no SDK.
+(with link, tag and mention facets, replies and image embeds), upload a blob,
+set the profile (display name, bio, picture, self-labels), and a few
+rate-limited reads. XRPC over `httpx`, no SDK.
 
 It was extracted in 2026-11 from two bots that each had their own copy,
 [Profane Town Crier](https://github.com/danhon/profane-town-crier) and
@@ -114,6 +115,35 @@ text = f"{body} · About me · The numbers"
 assert fits(text)
 client.post(text, [link(text, "About me", ABOUT_URL), link(text, "The numbers", DATA_URL)])
 ```
+
+## Reads
+
+A few reads, for bots that need to look before they post (from `v0.10.0`):
+
+| Method | From | Returns |
+|---|---|---|
+| `get_timeline(limit=, cursor=)` | the PDS, with the session | `Page` of feed items |
+| `get_author_feed(actor, limit=, cursor=, filter=)` | the public AppView | `Page` of feed items |
+| `get_profile(actor)`, `get_profiles([...])` (up to 25) | the public AppView | profile views |
+| `list_records(collection, repo=None, limit=, cursor=)` | the PDS, no credentials | `Page` of records (default: this account's) |
+
+A `Page` has `.items` and `.cursor`. Pass the cursor back for the next page;
+it's `None` after the last one.
+
+**Every read waits its turn at one limiter per process**, 3 requests a
+second by default: `shared_read_limiter()`. The AppView's budget (3,000
+requests per 5 minutes) is per IP, so every app on the box shares it, and a
+limiter per client would multiply by the number of clients. Sync and async
+clients in one process share the same limiter. To change the rate, set
+`shared_read_limiter().rate`. To give one client its own budget, pass
+`read_limiter=RateLimiter(rate)`, but then it isn't counted against the
+others.
+
+**A read is retried where a write isn't.** It changes nothing, so a `5xx` or
+a transport error is retried with backoff, up to `max_retries`. A `429`
+follows the write rules (`Retry-After` honoured; a bare one retried once,
+then `RateLimitedError`). An expired session logs in again once. Anything
+else raises a `BlueskyError`, never `AmbiguousWriteError`.
 
 ## What it does with failures
 
@@ -245,12 +275,16 @@ two months while its pictures were missing, and nobody saw it.
 
 ## Not in scope
 
-Rate limiting of AppView reads, scheduling, deduplication, templating
-(building the sentence; the facets and length check above are in),
-and dry-run all live in the apps. That's where the bots differ.
+Scheduling, deduplication, ledgers, templating (building the sentence; the
+facets and length check above are in) and dry-run all live in the apps.
+That's where the bots differ. So do reads beyond the few above, image
+resizing (no imaging dependency), and logging setup.
 
 ## Versions
 
+- `v0.10.0` (2026-12-02): reads: `get_timeline`, `get_author_feed`,
+  `get_profile(s)` and `list_records`, returning `Page`s, all through one
+  process-wide `RateLimiter` (`shared_read_limiter()`, 3/s). Additive.
 - `v0.9.0` (2026-12-02): `AsyncBlueskyClient` (`atproto_post.aio`), sharing
   one core of generator flows with `BlueskyClient`, which is now a thin
   driver over it. Additive; the sync client behaves as before and passes
@@ -293,7 +327,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.9.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.10.0.tar.gz",
 ]
 ```
 
@@ -308,8 +342,8 @@ To work on the library and an app together, `uv add --editable
 ## Releases
 
 ```bash
-make tag VERSION=0.10.0   # bump pyproject and uv.lock, check, commit, tag
-git push origin main v0.10.0
+make tag VERSION=0.11.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.11.0
 ```
 
 `make tag` refuses a dirty tree, bumps the version, re-locks, runs
