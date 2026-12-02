@@ -27,6 +27,7 @@ async client is deliberately not served by this (see the README).
 from __future__ import annotations
 
 import base64
+import copy
 import datetime as dt
 import hashlib
 import logging
@@ -43,6 +44,7 @@ log = logging.getLogger(__name__)
 POST_COLLECTION = "app.bsky.feed.post"
 PROFILE_COLLECTION = "app.bsky.actor.profile"
 STRONG_REF = "com.atproto.repo.strongRef"
+SELF_LABELS = "com.atproto.label.defs#selfLabels"
 
 # A `Retry-After` is honoured up to this long. A bot blocked for an hour on
 # one call is worse than giving up and letting the next tick try again.
@@ -138,6 +140,31 @@ def _raise_for(response: httpx.Response, what: str, *, ambiguous_5xx: bool = Fal
     raise BlueskyError(detail, status=code, error=name)
 
 
+def _blob_link(value: object) -> str | None:
+    """The CID inside a blob ref (`{"$type": "blob", "ref": {"$link": ...}}`)."""
+    if isinstance(value, dict) and value.get("$type") == "blob":
+        ref = value.get("ref")
+        link = ref.get("$link") if isinstance(ref, dict) else None
+        return link if isinstance(link, str) else None
+    return None
+
+
+def _blob_links(value: object) -> set[str]:
+    """Every blob CID a record refers to, however deep."""
+    found: set[str] = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        link = _blob_link(item)
+        if link:
+            found.add(link)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
 def blob_cid(content: bytes) -> str:
     """The CID a PDS gives `content` as a blob: CIDv1, raw codec, sha256,
     base32. Use it to recognise a blob already uploaded, and reuse its ref
@@ -217,6 +244,12 @@ class BlueskyClient:
         # handle -> DID, so a bridge mentioned in every post costs one lookup
         # per process rather than one per post.
         self._dids: dict[str, str] = {}
+        # Blob refs by CID. `_uploaded` holds refs no record has used yet;
+        # once a write that uses one succeeds it moves to `_blobs`, and only
+        # those are reused: an unreferenced blob is eventually discarded by
+        # the PDS, so reusing one could point a record at nothing.
+        self._uploaded: dict[str, dict] = {}
+        self._blobs: dict[str, dict] = {}
 
     def _url(self, method: str) -> str:
         return f"{self.pds}/xrpc/{method}"
@@ -341,13 +374,20 @@ class BlueskyClient:
             response = self._create(payload)
 
         code = response.status_code
-        _raise_for(response, "createRecord", ambiguous_5xx=True)
+        try:
+            _raise_for(response, "createRecord", ambiguous_5xx=True)
+        except AmbiguousWriteError:
+            raise
+        except BlueskyError:
+            self._forget_blobs(record)
+            raise
         try:
             data = response.json()
             uri = data["uri"]
         except (ValueError, KeyError, TypeError) as exc:
             raise AmbiguousWriteError(_describe("createRecord", response, "without a uri"),
                                       status=code) from exc
+        self._keep_blobs(record)
         return PostResult(uri=uri, cid=data.get("cid"))
 
     def reply_to(self, parent: PostResult | PostRef, text: str,
@@ -422,7 +462,7 @@ class BlueskyClient:
 
     # --- blobs ----------------------------------------------------------------
 
-    def upload_blob(self, content: bytes, content_type: str) -> dict:
+    def upload_blob(self, content: bytes, content_type: str, *, reuse: bool = True) -> dict:
         """Upload `content` and return the blob reference to put in a record.
 
         Unlike createRecord, this retries `5xx` too: a blob is content-addressed
@@ -431,11 +471,17 @@ class BlueskyClient:
         `BlueskyError` (`RateLimitedError` on a 429), never `AmbiguousWriteError`.
 
         Harmless, but not free: bsky.social caps uploads separately from posts.
-        A bot that posts the same picture again should keep the ref this
-        returns, keyed by `blob_cid(content)`, and put it in the new record
-        instead of uploading again. A record may reference a blob that another
-        record already uses."""
+        So with `reuse` (the default) the same bytes, once a record written
+        by this client uses them, come back from memory without a request
+        (from v0.8.0). If a write that reuses a ref is refused, the ref is
+        forgotten and the next call uploads afresh. The memory lasts as long
+        as the client; to reuse across restarts, keep the ref yourself, keyed
+        by `blob_cid(content)`."""
         mime = content_type.split(";", 1)[0].strip() or "application/octet-stream"
+        cid = blob_cid(content)
+        known = self._blobs.get(cid)
+        if reuse and known is not None and known.get("mimeType") == mime:
+            return copy.deepcopy(known)
         if self._access_jwt is None:
             self.login()
 
@@ -455,10 +501,25 @@ class BlueskyClient:
             raise BlueskyError(_transport("uploadBlob", exc)) from exc
         _raise_for(response, "uploadBlob")
         try:
-            return response.json()["blob"]
+            blob = response.json()["blob"]
         except (ValueError, KeyError, TypeError) as exc:
             raise BlueskyError(_describe("uploadBlob", response, "without a blob"),
                                status=response.status_code) from exc
+        link = _blob_link(blob)
+        if link:
+            self._uploaded[link] = copy.deepcopy(blob)
+        return blob
+
+    def _keep_blobs(self, record: object) -> None:
+        """A write using these blobs succeeded: they're safe to reuse."""
+        for link in _blob_links(record):
+            if link in self._uploaded:
+                self._blobs[link] = self._uploaded.pop(link)
+
+    def _forget_blobs(self, record: object) -> None:
+        """A write using these blobs was refused: perhaps one was discarded."""
+        for link in _blob_links(record):
+            self._blobs.pop(link, None)
 
     # --- profile -------------------------------------------------------------
     #
@@ -501,9 +562,57 @@ class BlueskyClient:
             raise BlueskyError(_describe("getRecord profile", r, "unreadable"),
                                status=r.status_code) from exc
 
-    def _put_profile(self, changes: dict) -> None:
+    def set_avatar(self, png: bytes) -> None:
+        """Make `png` the profile picture, keeping every other field of the
+        profile record (name, bio, banner) as it is."""
+        self.update_profile(avatar=png)
+
+    def update_profile(self, *, display_name: str | None = None,
+                       description: str | None = None,
+                       avatar: bytes | None = None,
+                       self_labels: list[str] | None = None) -> bool:
+        """Set the display name, bio, picture and/or self-labels, keeping
+        every field not named exactly as it is. Returns whether it wrote.
+
+        `None` means "leave it alone"; `""` clears a text field, and `[]`
+        clears the self-labels. An avatar is uploaded as `image/png`.
+
+        Nothing is written, and nothing uploaded, when the profile already
+        says what was asked (from v0.8.0): an avatar is compared by the CID
+        of its bytes. So a bot can set its avatar on every run.
+
+        `self_labels` replaces the profile's self-label set, e.g. `["bot"]`,
+        which atproto's bot guide recommends for automated accounts.
+
+        There is no client-side length check: the PDS refuses an over-long
+        name or bio as a `BlueskyError`.
+
+        State, not an event: a failure, ambiguous or not, may simply be run
+        again. A hand edit made between the read and the write is refused by
+        `swapRecord` rather than overwritten (`BlueskyError`, status 400)."""
+        if all(v is None for v in (display_name, description, avatar, self_labels)):
+            raise ValueError(
+                "update_profile needs display_name, description, avatar or self_labels")
+        if self_labels is not None and not all(isinstance(v, str) and v
+                                               for v in self_labels):
+            raise ValueError("self_labels must be non-empty strings")
         record, swap = self._profile_record()
-        record.update(changes)
+        before = copy.deepcopy(record)
+        if display_name is not None:
+            record["displayName"] = display_name
+        if description is not None:
+            record["description"] = description
+        if self_labels is not None:
+            if self_labels:
+                record["labels"] = {"$type": SELF_LABELS,
+                                    "values": [{"val": v} for v in self_labels]}
+            else:
+                record.pop("labels", None)
+        old_avatar = _blob_link(record.get("avatar"))
+        if avatar is not None and old_avatar != blob_cid(avatar):
+            record["avatar"] = self.upload_blob(avatar, "image/png")
+        if record == before:
+            return False
         payload = {"repo": self.did, "collection": PROFILE_COLLECTION, "rkey": "self",
                    "record": record}
         if swap:
@@ -512,38 +621,18 @@ class BlueskyClient:
             payload["swapRecord"] = swap
         r = self._authed(lambda h: self._client.post(
             self._url("com.atproto.repo.putRecord"), json=payload, headers=h))
-        _raise_for(r, "putRecord profile")
-
-    def set_avatar(self, png: bytes) -> None:
-        """Upload `png` and make it the profile picture, keeping every other
-        field of the profile record (name, bio, banner) as it is."""
-        self.update_profile(avatar=png)
-
-    def update_profile(self, *, display_name: str | None = None,
-                       description: str | None = None,
-                       avatar: bytes | None = None) -> None:
-        """Set the display name, bio and/or picture, keeping every field not
-        named exactly as it is.
-
-        `None` means "leave it alone"; `""` clears a text field. An avatar is
-        uploaded as `image/png`, like `set_avatar`.
-
-        There is no client-side length check: the PDS refuses an over-long
-        name or bio as a `BlueskyError`, and counting graphemes correctly is
-        not something this library does.
-
-        State, not an event: a failure wrote nothing, so the caller may simply
-        run it again."""
-        changes: dict[str, object] = {}
-        if display_name is not None:
-            changes["displayName"] = display_name
-        if description is not None:
-            changes["description"] = description
-        if avatar is not None:
-            changes["avatar"] = self.upload_blob(avatar, "image/png")
-        if not changes:
-            raise ValueError("update_profile needs display_name, description or avatar")
-        self._put_profile(changes)
+        try:
+            _raise_for(r, "putRecord profile")
+        except BlueskyError:
+            self._forget_blobs(record)
+            raise
+        self._keep_blobs(record)
+        new_avatar = _blob_link(record.get("avatar"))
+        if old_avatar and old_avatar != new_avatar:
+            # The PDS discards a blob no record uses any more, and only the
+            # profile used this one (inferred): don't hand it out again.
+            self._blobs.pop(old_avatar, None)
+        return True
 
     def close(self) -> None:
         self._client.close()

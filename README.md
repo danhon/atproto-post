@@ -12,7 +12,7 @@ the fleet's atproto conventions: "Bluesky clients" in `danhon/reverse-proxy`,
 `docs-site/docs/services/bluesky-clients.md`.
 
 ```python
-from atproto_post import AmbiguousWriteError, BlueskyClient, BlueskyError
+from atproto_post import AmbiguousWriteError, BlueskyClient, BlueskyError, images_embed
 
 with BlueskyClient("https://bsky.social", "bot.bsky.social", app_password,
                    langs=["en-US"]) as client:
@@ -24,10 +24,9 @@ with BlueskyClient("https://bsky.social", "bot.bsky.social", app_password,
         ...  # refused, nothing written: safe to try again next tick
 
     # An image post: upload first, then reference the blob in the embed.
-    # Keep the ref, keyed by blob_cid(jpeg_bytes), and reuse it next time.
+    # Alt text is required, and the size lets Bluesky lay it out uncropped.
     blob = client.upload_blob(jpeg_bytes, "image/jpeg")
-    client.post("A bird", embed={"$type": "app.bsky.embed.images",
-                                 "images": [{"alt": "A bird", "image": blob}]})
+    client.post("A bird", embed=images_embed([(blob, "A heron on a piling", (800, 600))]))
 
     # The profile, keeping every field not named. `None` means unchanged;
     # `""` clears a text field.
@@ -148,22 +147,46 @@ holds the response body (from `v0.6.0`): apps log `str(exc)`, and a body can
 echo what was sent. The transport exception is chained as `__cause__`.
 
 **Don't upload the same picture twice.** Uploading again is harmless, but
-uploads are capped separately from posts. `blob_cid(content)` gives the CID
-the PDS will assign (CIDv1, raw, sha256, base32): keep the ref that
-`upload_blob` returns under it, and put it straight into the next record. A
-record may reference a blob another record already uses. Checked live on
-2026-11-11: the CIDs of BlueBirdNET's cached pictures match the blobs on its
-posts.
+uploads are capped separately from posts. Within one client, `upload_blob`
+remembers the ref of any blob a record it wrote is using, and hands that ref
+back for the same bytes without a request (from `v0.8.0`). It doesn't reuse a
+blob no record uses yet: the PDS discards those. If a write that reused a ref
+is refused, the ref is forgotten and the next call uploads afresh.
+`reuse=False` always uploads.
 
-The profile is state, not an event: writing the same name, bio or picture
-twice is harmless, so any failure is safe to retry on the next run.
+To reuse across restarts, keep the ref yourself, keyed by `blob_cid(content)`,
+the CID the PDS will assign (CIDv1, raw, sha256, base32), and put it straight
+into the next record. A record may reference a blob another record already
+uses. Checked live on 2026-11-11: the CIDs of BlueBirdNET's cached pictures
+match the blobs on its posts.
+
+**Pictures.** `images_embed(images)` builds the embed from one to four
+`(blob, alt, (width, height))` tuples or `Image(blob, alt, width, height)`.
+Empty alt text is a `ValueError`, and `aspectRatio` is always written: without
+it Bluesky shows the picture cropped to a square until it loads. Measure and
+resize in the app; the library has no imaging dependency.
+
+**The profile is state, not an event.** Writing the same name, bio or
+picture twice is harmless, so any failure is safe to retry on the next run.
 `update_profile` reads the record, changes only the fields it was given, and
 writes it back with `swapRecord`, so a hand edit made between the read and the
 write is refused rather than overwritten (`BlueskyError`, status `400`), and
 the caller's next run reads the record afresh. `set_avatar(png)` is
-`update_profile(avatar=png)` with the defaults filled in. There is no
-client-side length check on the name or bio: the PDS refuses an over-long one,
-and counting graphemes correctly isn't this library's job.
+`update_profile(avatar=png)`.
+
+From `v0.8.0` it returns whether it wrote, and writes nothing when the profile
+already says what was asked. An avatar is compared by the CID of its bytes, so
+the same picture isn't uploaded again, and a bot can set its avatar on every
+run. A picture that was replaced is uploaded afresh if it comes back: the PDS
+discards a blob no record uses.
+
+`self_labels=["bot"]` sets the profile's self-labels (`[]` clears them).
+atproto's [bot guide](https://atproto.com/guides/bot-tutorial) recommends a
+`bot` self-label for automated accounts. Bluesky's moderation docs don't list
+`bot` among the values the app acts on, so it may not show anywhere yet.
+
+There is no client-side length check on the name or bio: the PDS refuses an
+over-long one.
 
 ## Logging
 
@@ -207,6 +230,12 @@ and dry-run all live in the apps. That's where the bots differ.
 
 ## Versions
 
+- `v0.8.0` (2026-12-02): `images_embed` / `Image` (alt text required,
+  `aspectRatio` always); `upload_blob` reuses refs a written record uses
+  (`reuse=False` to opt out); `update_profile` skips an unchanged profile
+  and an unchanged avatar, returns whether it wrote, and takes
+  `self_labels`. **Behaviour change:** `update_profile` no longer writes, or
+  uploads, when nothing would change.
 - `v0.7.0` (2026-12-02): text helpers: `graphemes`, `fits`, `link`,
   `links_in`, `tag`, `mention_facet`, `post_url`, `byte_index`;
   `client.mention(text, token, handle=)` for a short token. Adds the `regex`
@@ -239,7 +268,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.7.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.8.0.tar.gz",
 ]
 ```
 
@@ -254,8 +283,8 @@ To work on the library and an app together, `uv add --editable
 ## Releases
 
 ```bash
-make tag VERSION=0.8.0   # bump pyproject and uv.lock, check, commit, tag
-git push origin main v0.8.0
+make tag VERSION=0.9.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.9.0
 ```
 
 `make tag` refuses a dirty tree, bumps the version, re-locks, runs
