@@ -103,8 +103,15 @@ for example skip pictures for an hour, rather than trying again next tick.
 
 **Test the exception, not its message.** Every `BlueskyError` carries
 `.status`, the HTTP status, or `None` for a transport error or an unreadable
-reply. `RateLimitedError` (a `BlueskyError`, never ambiguous) adds
-`.retry_after`, in seconds or `None`.
+reply, and `.error`, the XRPC error name (`ExpiredToken`,
+`RateLimitExceeded`, ...) or `None`. `RateLimitedError` (a `BlueskyError`,
+never ambiguous) adds `.retry_after`, in seconds or `None`.
+
+**The message is safe to log.** It names the call, the status and the error
+name, `createRecord HTTP 500 (InternalServerError)`, or the exception type for
+a transport error, `createRecord transport error (ReadTimeout)`. It never
+holds the response body (from `v0.6.0`): apps log `str(exc)`, and a body can
+echo what was sent. The transport exception is chained as `__cause__`.
 
 **Don't upload the same picture twice.** Uploading again is harmless, but
 uploads are capped separately from posts. `blob_cid(content)` gives the CID
@@ -165,6 +172,12 @@ and dry-run all live in the apps. That's where the bots differ.
 
 ## Versions
 
+- `v0.6.0` (2026-12-02): error messages never carry the response body;
+  `.error` holds the XRPC error name. **Message change only:** code that
+  tests `.status` or the exception class needs no change.
+- `v0.5.0` (2026-11-27): replies and mentions: `reply_to`, `ReplyRef`,
+  `PostRef`, `resolve_handle` (cached per client), `mention`/`mentions`.
+  Additive. For shipbot.
 - `v0.4.0` (2026-11-26): `update_profile(display_name=, description=, avatar=)`,
   which changes only the fields named and keeps the rest of the profile
   record; `set_avatar` now goes through it, behaviour unchanged. Additive. For
@@ -186,7 +199,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.4.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.6.0.tar.gz",
 ]
 ```
 
@@ -201,8 +214,8 @@ To work on the library and an app together, `uv add --editable
 ## Releases
 
 ```bash
-make tag VERSION=0.5.0   # bump pyproject and uv.lock, check, commit, tag
-git push origin main v0.5.0
+make tag VERSION=0.7.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.7.0
 ```
 
 `make tag` refuses a dirty tree, bumps the version, re-locks, runs

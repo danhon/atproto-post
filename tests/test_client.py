@@ -700,3 +700,102 @@ def test_an_unknown_handle_is_a_bluesky_error():
     with pytest.raises(BlueskyError) as info:
         _client(handler).resolve_handle("nobody.test")
     assert info.value.status == 400
+
+
+# --- error messages carry no response body (v0.6.0, LOG-2) ---------------------
+
+MARKER = "BODY-MUST-NOT-BE-LOGGED"
+
+
+def _body(error: str | None = "InvalidRequest") -> dict:
+    body = {"message": f"{MARKER} with ?handle=x&secret=y"}
+    if error is not None:
+        body["error"] = error
+    return body
+
+
+def _always(path_suffix: str, response: httpx.Response | Exception):
+    """A server whose `path_suffix` call answers `response`; the rest succeed."""
+    def handler(request):
+        path = request.url.path
+        if path.endswith(path_suffix):
+            if isinstance(response, Exception):
+                raise response
+            return response
+        if path.endswith("createSession"):
+            return httpx.Response(200, json=SESSION)
+        if path.endswith("getRecord"):
+            return httpx.Response(200, json={"value": {"$type": "app.bsky.actor.profile"},
+                                             "cid": "c"})
+        if path.endswith("uploadBlob"):
+            return httpx.Response(200, json={"blob": {"$type": "blob"}})
+        return httpx.Response(200, json=CREATED)
+    return handler
+
+
+CALLS = {
+    "createSession": lambda c: c.login(),
+    "createRecord": lambda c: c.post("hi"),
+    "uploadBlob": lambda c: c.upload_blob(b"x", "image/png"),
+    "resolveHandle": lambda c: c.resolve_handle("someone.test"),
+    "getRecord": lambda c: c.update_profile(description="d"),
+    "putRecord": lambda c: c.update_profile(description="d"),
+}
+
+RESPONSES = {
+    "400": lambda: httpx.Response(400, json=_body()),
+    "500": lambda: httpx.Response(500, json=_body("InternalServerError")),
+    "429": lambda: httpx.Response(429, json=_body("RateLimitExceeded")),
+    "2xx without the field": lambda: httpx.Response(200, json=_body(None)),
+    "not json": lambda: httpx.Response(502, text=f"<html>{MARKER}</html>"),
+    "transport": lambda: httpx.ConnectError(f"{MARKER} https://bsky.social/?q=1"),
+}
+
+
+@pytest.mark.parametrize("call", sorted(CALLS))
+@pytest.mark.parametrize("kind", sorted(RESPONSES))
+def test_no_error_message_carries_the_body(call, kind):
+    if call == "putRecord" and kind == "2xx without the field":
+        pytest.skip("putRecord's reply is not read")
+    client = _client(_always(call, RESPONSES[kind]()))
+    with pytest.raises(BlueskyError) as info:
+        CALLS[call](client)
+    assert MARKER not in str(info.value)
+    assert MARKER not in repr(info.value)
+    assert "?" not in str(info.value)
+
+
+def test_the_message_names_the_call_status_and_error():
+    client = _client(_always("createRecord", httpx.Response(500, json=_body("InternalServerError"))))
+    with pytest.raises(AmbiguousWriteError) as info:
+        client.post("hi")
+    assert str(info.value) == "createRecord HTTP 500 (InternalServerError)"
+    assert info.value.status == 500
+    assert info.value.error == "InternalServerError"
+
+
+def test_a_transport_error_is_named_by_type_and_chained():
+    cause = httpx.ReadTimeout(MARKER)
+    client = _client(_always("createRecord", cause))
+    with pytest.raises(AmbiguousWriteError) as info:
+        client.post("hi")
+    assert str(info.value) == "createRecord transport error (ReadTimeout)"
+    assert info.value.__cause__ is cause
+    assert info.value.error is None
+
+
+def test_an_error_name_that_is_not_an_identifier_is_dropped():
+    weird = httpx.Response(400, json={"error": f"{MARKER} <script>", "message": "m"})
+    client = _client(_always("createRecord", weird))
+    with pytest.raises(BlueskyError) as info:
+        client.post("hi")
+    assert str(info.value) == "createRecord HTTP 400"
+    assert info.value.error is None
+
+
+def test_rate_limited_error_carries_the_error_name():
+    client = _client(_always("uploadBlob", httpx.Response(429, json=_body("RateLimitExceeded"))))
+    with pytest.raises(RateLimitedError) as info:
+        client.upload_blob(b"x", "image/png")
+    assert info.value.error == "RateLimitExceeded"
+    assert info.value.retry_after is None

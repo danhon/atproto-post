@@ -30,6 +30,7 @@ import base64
 import datetime as dt
 import hashlib
 import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -51,11 +52,18 @@ class BlueskyError(RuntimeError):
     """A PDS call was refused. Nothing was written.
 
     `status` is the HTTP status, or None for a transport error or an
-    unreadable reply, so callers can test it instead of the message."""
+    unreadable reply, so callers can test it instead of the message. `error`
+    is the XRPC error name from the reply (`ExpiredToken`,
+    `RateLimitExceeded`, ...), or None.
 
-    def __init__(self, message: str, *, status: int | None = None):
+    The message never holds the response body (from v0.6.0): apps log
+    `str(exc)`, and the fleet's logs never hold bodies. It names the call,
+    the status and the error name, which is all a caller can act on."""
+
+    def __init__(self, message: str, *, status: int | None = None, error: str | None = None):
         super().__init__(message)
         self.status = status
+        self.error = error
 
 
 class AmbiguousWriteError(BlueskyError):
@@ -73,8 +81,8 @@ class RateLimitedError(BlueskyError):
     not the limit that was hit."""
 
     def __init__(self, message: str, *, retry_after: float | None = None,
-                 status: int | None = 429):
-        super().__init__(message, status=status)
+                 status: int | None = 429, error: str | None = None):
+        super().__init__(message, status=status, error=error)
         self.retry_after = retry_after
 
 
@@ -88,17 +96,45 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None
 
 
+# An XRPC error name is a short identifier. Anything else in that field is
+# not trusted into a message.
+_ERROR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def _xrpc_error(response: httpx.Response) -> str | None:
+    """The XRPC `error` name in `response`'s body, if it has a sane one."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    name = body.get("error") if isinstance(body, dict) else None
+    return name if isinstance(name, str) and _ERROR_NAME.fullmatch(name) else None
+
+
+def _describe(what: str, response: httpx.Response, problem: str = "") -> str:
+    """`createRecord HTTP 500 (InternalServerError)`: never the body."""
+    name = _xrpc_error(response)
+    return (f"{what} HTTP {response.status_code}" + (f" {problem}" if problem else "")
+            + (f" ({name})" if name else ""))
+
+
+def _transport(what: str, exc: Exception) -> str:
+    """`createRecord transport error (ReadTimeout)`. The exception itself is
+    chained as `__cause__` for a traceback; its text is left out of the message."""
+    return f"{what} transport error ({type(exc).__name__})"
+
+
 def _raise_for(response: httpx.Response, what: str, *, ambiguous_5xx: bool = False) -> None:
     """Raise the right error for a 4xx/5xx `response`; return on success."""
     code = response.status_code
     if code < 400:
         return
-    detail = f"{what} HTTP {code}: {response.text[:300]}"
+    detail, name = _describe(what, response), _xrpc_error(response)
     if code == 429:
-        raise RateLimitedError(detail, retry_after=_retry_after(response))
+        raise RateLimitedError(detail, retry_after=_retry_after(response), error=name)
     if code >= 500 and ambiguous_5xx:
-        raise AmbiguousWriteError(detail, status=code)
-    raise BlueskyError(detail, status=code)
+        raise AmbiguousWriteError(detail, status=code, error=name)
+    raise BlueskyError(detail, status=code, error=name)
 
 
 def blob_cid(content: bytes) -> str:
@@ -244,14 +280,14 @@ class BlueskyClient:
                 retry_server_errors=True,
             )
         except httpx.TransportError as exc:
-            raise BlueskyError(f"createSession transport error: {exc}") from exc
+            raise BlueskyError(_transport("createSession", exc)) from exc
         _raise_for(response, "createSession")
         try:
             data = response.json()
             access_jwt, did = data["accessJwt"], data["did"]
         except (ValueError, KeyError, TypeError) as exc:
             raise BlueskyError(
-                f"createSession {response.status_code} without a session: {response.text[:300]}",
+                _describe("createSession", response, "without a session"),
                 status=response.status_code,
             ) from exc
         self._access_jwt = access_jwt
@@ -268,7 +304,7 @@ class BlueskyClient:
                 retry_server_errors=False,
             )
         except httpx.TransportError as exc:
-            raise AmbiguousWriteError(f"createRecord transport error: {exc}") from exc
+            raise AmbiguousWriteError(_transport("createRecord", exc)) from exc
 
     def post(self, text: str, facets: list[dict] | None = None, *,
              created_at: dt.datetime | None = None, embed: dict | None = None,
@@ -309,7 +345,7 @@ class BlueskyClient:
             data = response.json()
             uri = data["uri"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise AmbiguousWriteError(f"createRecord {code} without a uri: {response.text[:300]}",
+            raise AmbiguousWriteError(_describe("createRecord", response, "without a uri"),
                                       status=code) from exc
         return PostResult(uri=uri, cid=data.get("cid"))
 
@@ -342,13 +378,13 @@ class BlueskyClient:
             response = self._client.get(self._url("com.atproto.identity.resolveHandle"),
                                         params={"handle": handle})
         except httpx.TransportError as exc:
-            raise BlueskyError(f"resolveHandle transport error: {exc}") from exc
+            raise BlueskyError(_transport("resolveHandle", exc)) from exc
         _raise_for(response, "resolveHandle")
         try:
             did = response.json()["did"]
         except (ValueError, KeyError, TypeError) as exc:
             raise BlueskyError(
-                f"resolveHandle {response.status_code} without a did: {response.text[:300]}",
+                _describe("resolveHandle", response, "without a did"),
                 status=response.status_code) from exc
         self._dids[handle] = did
         return did
@@ -408,12 +444,12 @@ class BlueskyClient:
                 self.login()
                 response = send()
         except httpx.TransportError as exc:
-            raise BlueskyError(f"uploadBlob transport error: {exc}") from exc
+            raise BlueskyError(_transport("uploadBlob", exc)) from exc
         _raise_for(response, "uploadBlob")
         try:
             return response.json()["blob"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise BlueskyError(f"uploadBlob without a blob: {response.text[:300]}",
+            raise BlueskyError(_describe("uploadBlob", response, "without a blob"),
                                status=response.status_code) from exc
 
     # --- profile -------------------------------------------------------------
@@ -434,7 +470,7 @@ class BlueskyClient:
                 self.login()
                 response = send({"Authorization": f"Bearer {self._access_jwt}"})
         except httpx.TransportError as exc:
-            raise BlueskyError(f"transport error: {exc}") from exc
+            raise BlueskyError(_transport("profile", exc)) from exc
         return response
 
     def _profile_record(self) -> tuple[dict, str | None]:
@@ -454,7 +490,8 @@ class BlueskyClient:
             data = r.json()
             return dict(data["value"]), data.get("cid")
         except (ValueError, KeyError, TypeError) as exc:
-            raise BlueskyError(f"getRecord profile unreadable: {r.text[:300]}") from exc
+            raise BlueskyError(_describe("getRecord profile", r, "unreadable"),
+                               status=r.status_code) from exc
 
     def _put_profile(self, changes: dict) -> None:
         record, swap = self._profile_record()
