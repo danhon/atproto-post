@@ -11,6 +11,8 @@ from atproto_post import (AmbiguousWriteError, BlueskyClient, BlueskyError, Post
                          PostResult, RateLimitedError, blob_cid)
 from atproto_post import client as client_module
 
+from .conftest import make_client
+
 SESSION = {"accessJwt": "jwt-1", "refreshJwt": "r", "did": "did:plc:abc", "handle": "pipe.test"}
 CREATED = {"uri": "at://did:plc:abc/app.bsky.feed.post/1", "cid": "cid1"}
 
@@ -20,10 +22,11 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr(client_module.time, "sleep", lambda s: None)
 
 
+pytestmark = pytest.mark.usefixtures("both_clients")
+
+
 def _client(handler, **kwargs) -> BlueskyClient:
-    kwargs.setdefault("langs", ["en-US"])
-    return BlueskyClient("https://bsky.social", "pipe.test", "app-pass",
-                         client=httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+    return make_client(handler, **kwargs)
 
 
 def _router(create_responses):

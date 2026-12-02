@@ -1,12 +1,13 @@
-"""A minimal sync Bluesky PDS client for posting bots."""
+"""A minimal Bluesky PDS client for posting bots, sync and async."""
 
 from .client import (AmbiguousWriteError, BlueskyClient, BlueskyError, PostRef, PostResult,
                      RateLimitedError, ReplyRef, blob_cid)
+from .aio import AsyncBlueskyClient
 from .embeds import Image, images_embed
 from .text import (MAX_GRAPHEMES, byte_index, fits, graphemes, link, links_in, mention_facet,
                    post_url, tag)
 
-__all__ = ["AmbiguousWriteError", "BlueskyClient", "BlueskyError", "Image", "MAX_GRAPHEMES",
+__all__ = ["AmbiguousWriteError", "AsyncBlueskyClient", "BlueskyClient", "BlueskyError", "Image", "MAX_GRAPHEMES",
            "PostRef",
            "PostResult", "RateLimitedError", "ReplyRef", "blob_cid", "byte_index", "fits",
            "graphemes", "images_embed", "link", "links_in", "mention_facet", "post_url", "tag"]

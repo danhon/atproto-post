@@ -1,9 +1,8 @@
 # atproto-post
 
-A minimal, synchronous Bluesky PDS client for posting bots: log in, post
+A minimal Bluesky PDS client for posting bots, sync or async: log in, post
 (with link, tag and mention facets, replies and image embeds), upload a blob, and set the
-profile (display name, bio, picture). About 400 lines of XRPC over `httpx`, no
-SDK.
+profile (display name, bio, picture). XRPC over `httpx`, no SDK.
 
 It was extracted in 2026-11 from two bots that each had their own copy,
 [Profane Town Crier](https://github.com/danhon/profane-town-crier) and
@@ -33,6 +32,28 @@ with BlueskyClient("https://bsky.social", "bot.bsky.social", app_password,
     client.update_profile(display_name="Bird Bot", description="Birds, hourly")
     client.update_profile(avatar=png_bytes)
 ```
+
+## Async
+
+`AsyncBlueskyClient` is the same client for asyncio code: the same methods,
+awaited, and the same rules. A wait for a `Retry-After` awaits, so it never
+blocks the event loop. Calling the sync client from inside a running loop
+would block it for up to five minutes.
+
+```python
+from atproto_post import AsyncBlueskyClient
+
+async with AsyncBlueskyClient(pds, handle, app_password, langs=["en"]) as client:
+    result = await client.post("Hello", facets)
+```
+
+Both clients share one core (`atproto_post/_core.py`). Every operation there
+is a generator that yields the requests and waits it needs, and the two
+clients only carry them out. So what's retried, what's ambiguous and when a
+session has expired are decided once, and one table of tests runs against
+both clients. Calls on one async client run one at a time: they share its
+session and blob memory, so concurrent first posts log in once, not once
+each.
 
 ## Replies and mentions
 
@@ -224,12 +245,16 @@ two months while its pictures were missing, and nobody saw it.
 
 ## Not in scope
 
-Async, rate limiting of AppView reads, scheduling, deduplication, templating
+Rate limiting of AppView reads, scheduling, deduplication, templating
 (building the sentence; the facets and length check above are in),
 and dry-run all live in the apps. That's where the bots differ.
 
 ## Versions
 
+- `v0.9.0` (2026-12-02): `AsyncBlueskyClient` (`atproto_post.aio`), sharing
+  one core of generator flows with `BlueskyClient`, which is now a thin
+  driver over it. Additive; the sync client behaves as before and passes
+  the same tests. For speedcam and shipbot.
 - `v0.8.0` (2026-12-02): `images_embed` / `Image` (alt text required,
   `aspectRatio` always); `upload_blob` reuses refs a written record uses
   (`reuse=False` to opt out); `update_profile` skips an unchanged profile
@@ -268,7 +293,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.8.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.9.0.tar.gz",
 ]
 ```
 
@@ -283,8 +308,8 @@ To work on the library and an app together, `uv add --editable
 ## Releases
 
 ```bash
-make tag VERSION=0.9.0   # bump pyproject and uv.lock, check, commit, tag
-git push origin main v0.9.0
+make tag VERSION=0.10.0   # bump pyproject and uv.lock, check, commit, tag
+git push origin main v0.10.0
 ```
 
 `make tag` refuses a dirty tree, bumps the version, re-locks, runs
@@ -304,8 +329,9 @@ To tag by hand, run `make release-check` first — it is the same checks.
 uv run pytest -q
 ```
 
-No network: every request is served by `httpx.MockTransport`. CI runs them
-on every push.
+No network: every request is served by `httpx.MockTransport`. The client
+tests run twice, once per client (`tests/conftest.py`). CI runs them on every
+push.
 
 ## License
 

@@ -8,7 +8,10 @@ import httpx
 import pytest
 
 from atproto_post import BlueskyClient, BlueskyError, Image, blob_cid, images_embed
+from atproto_post import _core as core_module
 from atproto_post import client as client_module
+
+from .conftest import make_client
 
 SESSION = {"accessJwt": "jwt-1", "did": "did:plc:abc", "handle": "pipe.test"}
 CREATED = {"uri": "at://did:plc:abc/app.bsky.feed.post/1", "cid": "cid1"}
@@ -65,9 +68,11 @@ class Server:
         return self.calls.count(method)
 
 
+pytestmark = pytest.mark.usefixtures("both_clients")
+
+
 def _client(server: Server) -> BlueskyClient:
-    return BlueskyClient("https://bsky.social", "pipe.test", "pw", langs=["en-US"],
-                         client=httpx.Client(transport=httpx.MockTransport(server)))
+    return make_client(server, password="pw")
 
 
 # --- images_embed ---------------------------------------------------------------
@@ -218,7 +223,7 @@ def test_a_refused_profile_write_forgets_the_new_avatar():
 
 
 def test_the_blob_memory_is_bounded(monkeypatch):
-    monkeypatch.setattr(client_module, "MAX_REMEMBERED_BLOBS", 2)
+    monkeypatch.setattr(core_module, "MAX_REMEMBERED_BLOBS", 2)
     server = Server()
     client = _client(server)
     for content in (b"a", b"b", b"c"):

@@ -1,7 +1,7 @@
 [project]
 name = "atproto-post"
 version = "0.8.0"
-description = "A minimal sync Bluesky PDS client for posting bots: log in, post, set the avatar"
+description = "A minimal Bluesky PDS client for posting bots, sync and async: post, reply, facets, images, profile"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
