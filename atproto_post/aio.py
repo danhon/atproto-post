@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 
+from collections.abc import Callable
+
 import httpx
 
-from ._core import DEFAULT_APPVIEW, Flow, RateLimiter, Sleep
+from ._core import DEFAULT_APPVIEW, Flow, RateLimiter, Session, Sleep
 from ._ops import _Operations
 
 
@@ -24,11 +26,12 @@ class AsyncBlueskyClient(_Operations):
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
                  client: httpx.AsyncClient | None = None, appview: str = DEFAULT_APPVIEW,
-                 read_limiter: RateLimiter | None = None):
+                 read_limiter: RateLimiter | None = None, session: Session | None = None,
+                 on_session: Callable[[Session], None] | None = None):
         """As `BlueskyClient`. The read limiter is the same process-wide one by
         default, so sync and async clients in one process share the cap."""
         super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries,
-                         appview=appview, read_limiter=read_limiter)
+                         appview=appview, read_limiter=read_limiter, session=session, on_session=on_session)
         self._client = client or httpx.AsyncClient(timeout=timeout)
         self._sleep = asyncio.sleep
         # One flow at a time per client: they share the session and the blob

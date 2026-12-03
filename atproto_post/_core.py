@@ -45,6 +45,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Generator
 
@@ -373,6 +374,8 @@ class Policy:
 
 #                         name                 429    5xx        transport  auth
 CREATE_SESSION = Policy("createSession",     RETRY, RETRY,     RAISE,     auth=False)
+REFRESH_SESSION = Policy("refreshSession",   RETRY, RAISE,     RAISE,     auth=False)
+GET_SESSION = Policy("getSession",           RETRY, RAISE,     RAISE,     auth=True)
 CREATE_RECORD = Policy("createRecord",       RETRY, AMBIGUOUS, AMBIGUOUS, auth=True)
 UPLOAD_BLOB = Policy("uploadBlob",           RETRY, RETRY,     RAISE,     auth=True)
 GET_PROFILE = Policy("getRecord profile",    RETRY, RAISE,     RAISE,     auth=True)
@@ -387,6 +390,9 @@ def read_policy(method: str, *, auth: bool) -> Policy:
     return Policy(method, RETRY, RETRY, RETRY, auth=auth, limited=True)
 
 
+EXPIRED_TOKEN_ERRORS = {"ExpiredToken", "InvalidToken"}
+
+
 def _is_expired(response: httpx.Response) -> bool:
     """An expired or invalid session: `401`, or `400` with `ExpiredToken`."""
     if response.status_code == 401:
@@ -397,7 +403,18 @@ def _is_expired(response: httpx.Response) -> bool:
         body = response.json()
     except ValueError:
         return False
-    return isinstance(body, dict) and body.get("error") in {"ExpiredToken", "InvalidToken"}
+    return isinstance(body, dict) and body.get("error") in EXPIRED_TOKEN_ERRORS
+
+
+@dataclass(frozen=True)
+class Session:
+    """A resumable Bluesky session. Store it with the same care as a password."""
+
+    pds: str
+    did: str
+    handle: str
+    access_jwt: str = field(repr=False)
+    refresh_jwt: str = field(repr=False)
 
 
 class _Core:
@@ -406,7 +423,8 @@ class _Core:
 
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  max_retries: int = 4, appview: str = DEFAULT_APPVIEW,
-                 read_limiter: RateLimiter | None = None):
+                 read_limiter: RateLimiter | None = None, session: Session | None = None,
+                 on_session: Callable[[Session], None] | None = None):
         self.pds = pds.rstrip("/")
         self.appview = appview.rstrip("/")
         self.read_limiter = read_limiter or shared_read_limiter()
@@ -414,9 +432,17 @@ class _Core:
         self.username = username
         self.app_password = app_password
         self.max_retries = max_retries
-        self._access_jwt: str | None = None
-        self.did: str | None = None
-        self.handle: str | None = None
+        if session is not None and (
+            session.pds != self.pds or username.casefold() not in
+            (session.did.casefold(), session.handle.casefold())
+        ):
+            raise ValueError("Saved Bluesky session belongs to another PDS or account")
+        self._reuse_session = session is not None or on_session is not None
+        self._on_session = on_session
+        self._access_jwt = session.access_jwt if session else None
+        self._refresh_jwt = session.refresh_jwt if session else None
+        self.did = session.did if session else None
+        self.handle = session.handle if session else None
         # handle -> DID, so a bridge mentioned in every post costs one lookup
         # per process rather than one per post.
         self._dids: dict[str, str] = {}
@@ -449,7 +475,7 @@ class _Core:
 
         A 429 with Retry-After is retried, waiting that long (capped). A bare
         429 is retried once, after a second, in case it was a burst limit; a
-        second one is raised. An expired session logs in again once, and that
+        second one is raised. An expired session is renewed once, and that
         try doesn't count against `max_retries`."""
         if policy.auth:
             yield from self._session()
@@ -481,8 +507,8 @@ class _Core:
                 continue
             code = response.status_code
             if policy.auth and not relogged and _is_expired(response):
-                log.info("session expired; logging in again")
-                yield from self._login()
+                log.info("session expired, renewing")
+                yield from self._renew_session()
                 relogged = True
                 attempt -= 1
                 continue
@@ -511,16 +537,64 @@ class _Core:
         response = yield from self._call(CREATE_SESSION, lambda: Request(
             "POST", self._url("com.atproto.server.createSession"),
             json={"identifier": self.username, "password": self.app_password}))
+        self._accept_session(response, CREATE_SESSION.name)
+        log.info("logged in as %s (%s)", self.handle, self.did)
+
+    def _accept_session(self, response: httpx.Response, method: str) -> None:
         try:
             data = response.json()
             access_jwt, did = data["accessJwt"], data["did"]
+            handle = data.get("handle", self.username)
+            refresh_jwt = data.get("refreshJwt")
+            if not all(isinstance(value, str) and value for value in (access_jwt, did, handle)):
+                raise ValueError("invalid session fields")
+            if self._reuse_session and not (isinstance(refresh_jwt, str) and refresh_jwt):
+                raise ValueError("missing refresh token")
+            if self._reuse_session and self.did is not None and did != self.did:
+                raise ValueError("session changed account")
         except (ValueError, KeyError, TypeError) as exc:
-            raise BlueskyError(_describe("createSession", response, "without a session"),
+            raise BlueskyError(_describe(method, response, "without a usable session"),
                                status=response.status_code) from exc
+        if self._on_session is not None:
+            try:
+                self._on_session(Session(self.pds, did, handle, access_jwt, refresh_jwt))
+            except OSError as exc:
+                raise BlueskyError("could not save Bluesky session") from exc
         self._access_jwt = access_jwt
+        self._refresh_jwt = refresh_jwt
         self.did = did
-        self.handle = data.get("handle", self.username)
-        log.info("logged in as %s (%s)", self.handle, self.did)
+        self.handle = handle
+
+    def _renew_session(self) -> Flow:
+        if self._reuse_session and self._refresh_jwt:
+            try:
+                response = yield from self._call(REFRESH_SESSION, lambda: Request(
+                    "POST", self._url("com.atproto.server.refreshSession"),
+                    headers={"Authorization": f"Bearer {self._refresh_jwt}"}))
+            except BlueskyError as exc:
+                if not (exc.status == 401 or
+                        (exc.status == 400 and exc.error in EXPIRED_TOKEN_ERRORS)):
+                    raise
+            else:
+                self._accept_session(response, REFRESH_SESSION.name)
+                return
+        yield from self._login()
+
+    def _confirm_session(self) -> Flow:
+        if not self._reuse_session or not self._access_jwt:
+            yield from self._login()
+            return
+        response = yield from self._call(GET_SESSION, lambda: Request(
+            "GET", self._url("com.atproto.server.getSession")))
+        try:
+            data = response.json()
+            handle = data["handle"]
+            if not isinstance(handle, str) or not handle or data["did"] != self.did:
+                raise ValueError("invalid account")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BlueskyError(_describe(GET_SESSION.name, response, "without a usable account"),
+                               status=response.status_code) from exc
+        self.handle = handle
 
     def _session(self) -> Flow:
         if self._access_jwt is None:

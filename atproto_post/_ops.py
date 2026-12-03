@@ -99,10 +99,8 @@ class _Operations(_Core):
 
     @operation
     def login(self) -> None:
-        """Start a session. Every failure raises `BlueskyError`, never
-        `AmbiguousWriteError` or an httpx exception: createSession writes
-        nothing, so it is always safe to try again (from v0.2.1)."""
-        return self._login()
+        """Start a session, or verify the supplied session with the PDS."""
+        return self._confirm_session()
 
     @operation
     def post(self, text: str, facets: list[dict] | None = None, *,

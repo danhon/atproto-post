@@ -27,13 +27,15 @@ from __future__ import annotations
 
 import time
 
+from collections.abc import Callable
+
 import httpx
 
 # Re-exported: `from atproto_post.client import ...` worked before v0.9.0.
 from ._core import (DEFAULT_APPVIEW, MAX_REMEMBERED_BLOBS,  # noqa: F401
                     MAX_RETRY_WAIT_SECONDS, AmbiguousWriteError, BlueskyError, Flow, Page,
                     PostRef, PostResult, RateLimitedError, RateLimiter, ReplyRef, Request,
-                    Sleep, _Core, blob_cid, log)
+                    Session, Sleep, _Core, blob_cid, log)
 from ._ops import _Operations
 
 
@@ -41,7 +43,8 @@ class BlueskyClient(_Operations):
     def __init__(self, pds: str, username: str, app_password: str, *, langs: list[str],
                  timeout: float = 30.0, max_retries: int = 4,
                  client: httpx.Client | None = None, appview: str = DEFAULT_APPVIEW,
-                 read_limiter: RateLimiter | None = None):
+                 read_limiter: RateLimiter | None = None, session: Session | None = None,
+                 on_session: Callable[[Session], None] | None = None):
         """`langs` has no default on purpose: the bots differ (en-GB, en-US), and
         a default would be silently wrong for one of them.
 
@@ -49,7 +52,7 @@ class BlueskyClient(_Operations):
         (`shared_read_limiter()`, 3 requests a second); unauthenticated ones
         go to `appview`."""
         super().__init__(pds, username, app_password, langs=langs, max_retries=max_retries,
-                         appview=appview, read_limiter=read_limiter)
+                         appview=appview, read_limiter=read_limiter, session=session, on_session=on_session)
         self._client = client or httpx.Client(timeout=timeout)
 
     def _run(self, flow: Flow):

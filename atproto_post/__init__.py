@@ -2,7 +2,7 @@
 
 from .client import (AmbiguousWriteError, BlueskyClient, BlueskyError, PostRef, PostResult,
                      RateLimitedError, ReplyRef, blob_cid)
-from ._core import Page, RateLimiter, shared_read_limiter
+from ._core import Page, RateLimiter, Session, shared_read_limiter
 from .aio import AsyncBlueskyClient
 from .embeds import Image, images_embed
 from .text import (MAX_GRAPHEMES, byte_index, fits, graphemes, link, links_in, mention_facet,
@@ -10,6 +10,6 @@ from .text import (MAX_GRAPHEMES, byte_index, fits, graphemes, link, links_in, m
 
 __all__ = ["AmbiguousWriteError", "AsyncBlueskyClient", "BlueskyClient", "BlueskyError",
            "Image", "MAX_GRAPHEMES", "Page", "PostRef", "PostResult", "RateLimitedError",
-           "RateLimiter", "ReplyRef", "blob_cid", "byte_index", "fits", "graphemes",
+           "RateLimiter", "ReplyRef", "Session", "blob_cid", "byte_index", "fits", "graphemes",
            "images_embed", "link", "links_in", "mention_facet", "post_url",
            "shared_read_limiter", "tag"]

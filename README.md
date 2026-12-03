@@ -148,6 +148,20 @@ follows the write rules (`Retry-After` honoured; a bare one retried once,
 then `RateLimitedError`). An expired session logs in again once. Anything
 else raises a `BlueskyError`, never `AmbiguousWriteError`.
 
+## Reuse sessions across runs
+
+Both clients accept an optional `session` and an `on_session` callback. Load a
+saved `Session` at startup. Persist the session in the callback whenever a
+login or refresh returns new tokens. Calling `login()` with a saved session
+checks its account at the PDS. A request rejected with an expired access
+token refreshes the session and then retries once. A rejected refresh token
+allows a fresh login. A refresh timeout or server error leaves recovery to a
+later invocation.
+
+The session contains bearer credentials. Use private storage, replace the
+saved value atomically, and serialize use of the same refresh token across
+processes. The callback runs before the client uses the returned tokens.
+
 ## What it does with failures
 
 | Response | `login` (createSession) | `post` (createRecord) | `upload_blob` | `update_profile` (getRecord, putRecord) |
@@ -249,7 +263,7 @@ logging itself: no handlers, no levels. What it says:
 
 | Level | When |
 |---|---|
-| `INFO` | `logged in as <handle> (<did>)`; `session expired; logging in again` |
+| `INFO` | `logged in as <handle> (<did>)`; `session expired, renewing` |
 | `WARNING` | `<call> returned <code>; retrying in <n>s (<attempt>/<max>)`, on a `429` (any call but `resolve_handle`; once only without `Retry-After`) or a `5xx` (`login`, `upload_blob`, reads); `<call> transport error (<type>); retrying ...` on a read |
 
 **It doesn't log post outcomes.** Posted, refused and ambiguous all come back
@@ -285,7 +299,8 @@ resizing (no imaging dependency), and logging setup.
 
 ## Versions
 
-- Unreleased: every call runs under one call policy (atproto-post#7).
+- `v0.11.0` (2026-12-03): sync and async clients can resume a saved session and
+  refresh its tokens. Every call runs under one call policy (atproto-post#7).
   **Behaviour change:** `update_profile` and `set_avatar` now retry a `429`
   like every other call (`Retry-After` honoured; a bare one retried once),
   where before they raised it at once. Retry log lines name the call
@@ -335,7 +350,7 @@ git dependency would fail inside `docker compose build`:
 
 ```toml
 dependencies = [
-    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.10.0.tar.gz",
+    "atproto-post @ https://github.com/danhon/atproto-post/archive/refs/tags/v0.11.0.tar.gz",
 ]
 ```
 
